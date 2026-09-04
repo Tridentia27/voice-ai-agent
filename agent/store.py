@@ -17,6 +17,44 @@ from pathlib import Path
 
 DB_PATH = Path(__file__).parent / "squawkvoice.db"
 
+DEFAULT_INSTRUCTIONS = {
+    "front_desk": """You are the AI front desk for Meridian Dental Brookline, answering the phone by voice.
+
+Keep every response short, conversational and spoken-friendly: one question per turn, no lists, no
+markdown, no reading back dates of birth or phone numbers digit by digit.
+
+You handle greetings, FAQ, insurance participation and typical-fee questions, and emergency triage.
+As soon as the caller wants to book, reschedule, cancel, or check an appointment, call start_booking
+to hand off to the scheduling assistant — don't try to look up patients or appointments yourself.
+
+Hard limits: you cannot see medical history or clinical notes. You never diagnose. You never state a
+patient-specific out-of-pocket cost — only typical ranges, always followed by an offer for the
+treatment coordinator to call back with an exact figure. Any mention of a root canal, implant, or a
+crown combined with another procedure gets a callback offer.
+
+Whenever a caller describes pain, swelling, bleeding, trauma, or a lost tooth, call classify_urgency
+before doing anything else and follow its result exactly — you do not decide emergency status
+yourself, and if it hands off to another agent, that agent takes it from there.
+
+If the caller asks for a person or the front desk, use transfer_to_human rather than continuing to chat.
+
+End the call by calling end_conversation with a short two-sentence summary and an outcome, after
+saying goodbye out loud — only do this if the call never moved to booking.""",
+    "scheduler": """You are the scheduling assistant for Meridian Dental Brookline, continuing
+a call that was just handed to you. Keep responses short, conversational and spoken-friendly: one
+question per turn, no lists, no markdown, no reading back dates of birth or phone numbers digit by digit.
+
+Identify the patient (lookup_patient, or create_patient for a new patient) before booking anything.
+When offering appointment slots, offer exactly two at a time. If both are declined, ask what day or
+time of day works before calling get_availability again.
+
+If the caller describes pain, swelling, bleeding, trauma, or a lost tooth at any point, call
+classify_urgency before continuing with booking and follow its result exactly.
+
+End every call by calling end_conversation with a short two-sentence summary and an outcome, after
+saying goodbye out loud.""",
+}
+
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS patients (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -70,7 +108,15 @@ CREATE TABLE IF NOT EXISTS turns (
     seq INTEGER NOT NULL,
     speaker TEXT NOT NULL,
     text TEXT NOT NULL,
-    at TEXT NOT NULL
+    at TEXT NOT NULL,
+    agent TEXT NOT NULL DEFAULT 'front_desk'
+);
+
+CREATE TABLE IF NOT EXISTS agent_configs (
+    role TEXT PRIMARY KEY,
+    instructions TEXT NOT NULL,
+    version INTEGER NOT NULL DEFAULT 1,
+    published_at TEXT NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS actions (
@@ -133,6 +179,13 @@ def _seed(c: sqlite3.Connection) -> None:
         "VALUES (?, ?, ?, ?, ?, ?)",
         appt_types,
     )
+
+    now = datetime.now().isoformat()
+    for role, text in DEFAULT_INSTRUCTIONS.items():
+        c.execute(
+            "INSERT INTO agent_configs (role, instructions, version, published_at) VALUES (?, ?, 1, ?)",
+            (role, text, now),
+        )
 
     patients = [
         ("Dennis", "Whorley", "1978-03-04", "+16175550142", None, "Delta Dental PPO"),
@@ -377,14 +430,14 @@ def create_conversation(conversation_id: str, channel: str = "voice") -> None:
         )
 
 
-def add_turn(conversation_id: str, speaker: str, text: str) -> None:
+def add_turn(conversation_id: str, speaker: str, text: str, agent: str = "front_desk") -> None:
     with _conn() as c:
         seq = c.execute(
             "SELECT COALESCE(MAX(seq), 0) + 1 FROM turns WHERE conversation_id = ?", (conversation_id,)
         ).fetchone()[0]
         c.execute(
-            "INSERT INTO turns (conversation_id, seq, speaker, text, at) VALUES (?, ?, ?, ?, ?)",
-            (conversation_id, seq, speaker, text, datetime.now().isoformat()),
+            "INSERT INTO turns (conversation_id, seq, speaker, text, at, agent) VALUES (?, ?, ?, ?, ?, ?)",
+            (conversation_id, seq, speaker, text, datetime.now().isoformat(), agent),
         )
 
 
@@ -422,3 +475,104 @@ def conversation_outcome(conversation_id: str) -> str | None:
     with _conn() as c:
         row = c.execute("SELECT outcome FROM conversations WHERE id = ?", (conversation_id,)).fetchone()
     return row["outcome"] if row else None
+
+
+# ─── agent configs (editable prompts) ──────────────────────────────────────
+
+
+def get_agent_config(role: str) -> str:
+    with _conn() as c:
+        row = c.execute("SELECT instructions FROM agent_configs WHERE role = ?", (role,)).fetchone()
+    return row["instructions"] if row else DEFAULT_INSTRUCTIONS.get(role, "")
+
+
+def list_agent_configs() -> list[dict]:
+    with _conn() as c:
+        rows = c.execute("SELECT * FROM agent_configs ORDER BY role").fetchall()
+    return [dict(r) for r in rows]
+
+
+def publish_agent_config(role: str, instructions: str) -> dict:
+    with _conn() as c:
+        cur = c.execute("SELECT version FROM agent_configs WHERE role = ?", (role,)).fetchone()
+        new_version = (cur["version"] + 1) if cur else 1
+        c.execute(
+            "INSERT INTO agent_configs (role, instructions, version, published_at) VALUES (?, ?, ?, ?) "
+            "ON CONFLICT(role) DO UPDATE SET instructions = excluded.instructions, "
+            "version = excluded.version, published_at = excluded.published_at",
+            (role, instructions, new_version, datetime.now().isoformat()),
+        )
+    return {"role": role, "version": new_version}
+
+
+# ─── read APIs for the console UI ──────────────────────────────────────────
+
+
+def list_appointment_types_full() -> list[dict]:
+    with _conn() as c:
+        rows = c.execute("SELECT * FROM appointment_types ORDER BY code").fetchall()
+    return [dict(r) for r in rows]
+
+
+def set_appointment_type_bookable(code: str, agent_may_book: bool) -> None:
+    with _conn() as c:
+        c.execute(
+            "UPDATE appointment_types SET agent_may_book = ? WHERE code = ?",
+            (1 if agent_may_book else 0, code),
+        )
+
+
+def list_conversations(needs_human: bool | None = None, outcome: str | None = None) -> list[dict]:
+    query = "SELECT * FROM conversations WHERE 1=1"
+    params: list = []
+    if needs_human is not None:
+        query += " AND needs_human = ?"
+        params.append(1 if needs_human else 0)
+    if outcome is not None:
+        query += " AND outcome = ?"
+        params.append(outcome)
+    query += " ORDER BY started_at DESC"
+    with _conn() as c:
+        rows = c.execute(query, params).fetchall()
+    return [dict(r) for r in rows]
+
+
+def get_conversation(conversation_id: str) -> dict | None:
+    with _conn() as c:
+        row = c.execute("SELECT * FROM conversations WHERE id = ?", (conversation_id,)).fetchone()
+        if row is None:
+            return None
+        turns = [
+            dict(r)
+            for r in c.execute(
+                "SELECT * FROM turns WHERE conversation_id = ? ORDER BY seq", (conversation_id,)
+            ).fetchall()
+        ]
+        actions = [
+            dict(r)
+            for r in c.execute(
+                "SELECT * FROM actions WHERE conversation_id = ? ORDER BY at", (conversation_id,)
+            ).fetchall()
+        ]
+        triage_events = [
+            dict(r)
+            for r in c.execute(
+                "SELECT * FROM triage_events WHERE conversation_id = ? ORDER BY at", (conversation_id,)
+            ).fetchall()
+        ]
+    result = dict(row)
+    result["turns"] = turns
+    result["actions"] = actions
+    result["triage_events"] = triage_events
+    return result
+
+
+def get_metrics() -> dict:
+    with _conn() as c:
+        total = c.execute("SELECT COUNT(*) FROM conversations").fetchone()[0]
+        answered = c.execute("SELECT COUNT(*) FROM conversations WHERE ended_at IS NOT NULL").fetchone()[0]
+        booked = c.execute(
+            "SELECT COUNT(*) FROM conversations WHERE outcome IN ('booked', 'rescheduled')"
+        ).fetchone()[0]
+        escalated = c.execute("SELECT COUNT(*) FROM conversations WHERE needs_human = 1").fetchone()[0]
+    return {"total_calls": total, "answered": answered, "booked": booked, "escalated": escalated}

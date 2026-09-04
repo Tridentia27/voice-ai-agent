@@ -15,8 +15,11 @@ store.init_db()
 
 async def entrypoint(ctx: JobContext):
     await ctx.connect()
-    conversation_id = ctx.job.id
+    # The room name (server-generated, unique per call, known to the browser) is used as the
+    # conversation id so the console UI can correlate "the call I just started" with its record.
+    conversation_id = ctx.room.name
     store.create_conversation(conversation_id, channel="voice")
+    shared = SharedState(conversation_id)
 
     session = AgentSession(
         vad=silero.VAD.load(),
@@ -32,9 +35,8 @@ async def entrypoint(ctx: JobContext):
         if not isinstance(event.item, ChatMessage) or event.item.role not in ("user", "assistant"):
             return
         speaker = "caller" if event.item.role == "user" else "agent"
-        store.add_turn(conversation_id, speaker, event.item.text_content or "")
+        store.add_turn(conversation_id, speaker, event.item.text_content or "", shared.current_agent)
 
-    shared = SharedState(conversation_id)
     await session.start(agent=FrontDeskAgent(shared), room=ctx.room)
     await session.generate_reply(instructions="Greet the caller briefly and ask how you can help.")
 

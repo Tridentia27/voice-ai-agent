@@ -27,6 +27,7 @@ class SharedState:
     def __init__(self, conversation_id: str):
         self.conversation_id = conversation_id
         self.matched_patient_id: Optional[int] = None
+        self.current_agent = "front_desk"
 
 
 def _fmt_dt(dt: datetime) -> str:
@@ -90,34 +91,11 @@ def _do_end_conversation(shared: SharedState, outcome: str, summary: str) -> str
     return "Conversation closed."
 
 
-FRONT_DESK_INSTRUCTIONS = """You are the AI front desk for Meridian Dental Brookline, answering the phone by voice.
-
-Keep every response short, conversational and spoken-friendly: one question per turn, no lists, no
-markdown, no reading back dates of birth or phone numbers digit by digit.
-
-You handle greetings, FAQ, insurance participation and typical-fee questions, and emergency triage.
-As soon as the caller wants to book, reschedule, cancel, or check an appointment, call start_booking
-to hand off to the scheduling assistant — don't try to look up patients or appointments yourself.
-
-Hard limits: you cannot see medical history or clinical notes. You never diagnose. You never state a
-patient-specific out-of-pocket cost — only typical ranges, always followed by an offer for the
-treatment coordinator to call back with an exact figure. Any mention of a root canal, implant, or a
-crown combined with another procedure gets a callback offer.
-
-Whenever a caller describes pain, swelling, bleeding, trauma, or a lost tooth, call classify_urgency
-before doing anything else and follow its result exactly — you do not decide emergency status
-yourself, and if it hands off to another agent, that agent takes it from there.
-
-If the caller asks for a person or the front desk, use transfer_to_human rather than continuing to chat.
-
-End the call by calling end_conversation with a short two-sentence summary and an outcome, after
-saying goodbye out loud — only do this if the call never moved to booking."""
-
-
 class FrontDeskAgent(Agent):
     def __init__(self, shared: SharedState, chat_ctx=None):
-        super().__init__(instructions=FRONT_DESK_INSTRUCTIONS, chat_ctx=chat_ctx)
+        super().__init__(instructions=store.get_agent_config("front_desk"), chat_ctx=chat_ctx)
         self.shared = shared
+        self.shared.current_agent = "front_desk"
 
     @function_tool()
     async def check_insurance_participation(self, context: RunContext, carrier_name: str) -> str:
@@ -149,6 +127,7 @@ class FrontDeskAgent(Agent):
         """
         result = await _do_classify_urgency(self.shared, symptoms_description)
         if result.level == "EMERGENT":
+            self.shared.current_agent = "emergency_transfer"
             return EmergencyTransferAgent(self.shared, chat_ctx=self.chat_ctx), None
         return f"Triage level: {result.level}. {result.instruction}"
 
@@ -157,6 +136,7 @@ class FrontDeskAgent(Agent):
         """Hand off to the scheduling assistant to look up or create the patient and book,
         reschedule, cancel, or list appointments. Call this as soon as the caller wants to do any
         of those things."""
+        self.shared.current_agent = "scheduler"
         return SchedulerAgent(self.shared, chat_ctx=self.chat_ctx), "Sure, let me pull that up."
 
     @function_tool()
@@ -202,25 +182,11 @@ class FrontDeskAgent(Agent):
         return _do_end_conversation(self.shared, outcome, summary)
 
 
-SCHEDULER_INSTRUCTIONS = """You are the scheduling assistant for Meridian Dental Brookline, continuing
-a call that was just handed to you. Keep responses short, conversational and spoken-friendly: one
-question per turn, no lists, no markdown, no reading back dates of birth or phone numbers digit by digit.
-
-Identify the patient (lookup_patient, or create_patient for a new patient) before booking anything.
-When offering appointment slots, offer exactly two at a time. If both are declined, ask what day or
-time of day works before calling get_availability again.
-
-If the caller describes pain, swelling, bleeding, trauma, or a lost tooth at any point, call
-classify_urgency before continuing with booking and follow its result exactly.
-
-End every call by calling end_conversation with a short two-sentence summary and an outcome, after
-saying goodbye out loud."""
-
-
 class SchedulerAgent(Agent):
     def __init__(self, shared: SharedState, chat_ctx=None):
-        super().__init__(instructions=SCHEDULER_INSTRUCTIONS, chat_ctx=chat_ctx)
+        super().__init__(instructions=store.get_agent_config("scheduler"), chat_ctx=chat_ctx)
         self.shared = shared
+        self.shared.current_agent = "scheduler"
 
     @function_tool()
     async def lookup_patient(
@@ -430,6 +396,7 @@ class SchedulerAgent(Agent):
         """
         result = await _do_classify_urgency(self.shared, symptoms_description)
         if result.level == "EMERGENT":
+            self.shared.current_agent = "emergency_transfer"
             return EmergencyTransferAgent(self.shared, chat_ctx=self.chat_ctx), None
         return f"Triage level: {result.level}. {result.instruction}"
 
@@ -459,9 +426,10 @@ class EmergencyTransferAgent(Agent):
     def __init__(self, shared: SharedState, chat_ctx=None):
         super().__init__(instructions="Stay silent; on_enter handles this call deterministically.", chat_ctx=chat_ctx)
         self.shared = shared
+        self.shared.current_agent = "emergency_transfer"
 
     async def on_enter(self) -> None:
-        store.add_turn(self.shared.conversation_id, "agent", triage.EMERGENT_SCRIPT)
+        store.add_turn(self.shared.conversation_id, "agent", triage.EMERGENT_SCRIPT, "emergency_transfer")
         await self.session.say(triage.EMERGENT_SCRIPT, allow_interruptions=False)
         _do_transfer_to_human(self.shared, "EMERGENT triage", "on_call_clinical")
         _do_end_conversation(self.shared, "escalated", "Emergency triage — transferred to on-call clinical.")

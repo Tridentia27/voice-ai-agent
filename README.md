@@ -1,7 +1,9 @@
-# Voice AI Agent (v1)
+# SquawkVoice Dental (prototype)
 
-A minimal voice AI agent built on LiveKit Cloud. This is scoped to voice only — chat and email
-channels will be added later, reusing the same agent logic.
+An AI dental front-desk voice agent, built on LiveKit Cloud + Anthropic Claude, with a real
+operator console. Scoped down from the full product spec (see `Downloads/SquawkVoice Dental —
+*.md` for the PRD/architecture/design docs this follows) to what's honestly buildable with two
+vendors and a local mock PMS instead of a real Open Dental integration.
 
 ## Stack
 
@@ -12,19 +14,39 @@ channels will be added later, reusing the same agent logic.
 - **LLM**: Claude, via Anthropic API (not available through LiveKit Inference, needs its own key)
 - **TTS**: Inworld TTS-2, via [LiveKit Inference](https://docs.livekit.io/agents/models/tts/) — no
   separate account/key, billed through LiveKit Cloud
-- **Server**: FastAPI — issues LiveKit access tokens and serves the web client
-- **Client**: plain HTML/JS using `livekit-client`
+- **PMS**: a local SQLite mock (`agent/store.py`) standing in for Open Dental — same tool
+  contracts as the real PRD, swappable later
+- **Server**: FastAPI — LiveKit tokens, the console's data API, serves the plain-HTML test client
+- **Console**: React + Vite + Tailwind, the operator UI from the UX Design Spec
 
 ## Structure
 
 ```
-agent/    LiveKit Agents worker (deploys to LiveKit Cloud)
-server/   FastAPI token endpoint + static web client (deploys to Render)
+agent/    LiveKit Agents worker: multi-agent handoff, tools, triage, mock PMS (deploys to LiveKit Cloud)
+server/   FastAPI: LiveKit tokens + console data API + static test client (deploys to Render)
+console/  React operator console: Inbox, Agents (booking rules + prompt editor), Test Call
 ```
+
+## The agent architecture
+
+Three agents, using LiveKit's native agent-handoff primitive (not a separate framework):
+
+- **FrontDeskAgent** — greets, FAQ, insurance/fees, runs triage, hands off to Scheduler once the
+  caller wants to book/reschedule/cancel/check an appointment.
+- **SchedulerAgent** — patient lookup/create, availability, book/reschedule/cancel, list
+  appointments.
+- **EmergencyTransferAgent** — reached only when triage returns EMERGENT. Deliberately has **zero**
+  booking tools, so "no booking after an emergency" is a structural guarantee, not a runtime flag
+  the model could talk its way around.
+
+Triage itself is a deterministic keyword-rule engine for EMERGENT (see `agent/triage.py`), with a
+Claude fallback that can only return URGENT or ROUTINE — the architecture never lets the LLM decide
+something is an emergency on its own.
 
 ## Prerequisites
 
-- Python 3.9+
+- Python 3.9+ (server) and Python 3.10+ (agent — LiveKit Agents needs `typing.TypeAlias`)
+- Node 18+ (console)
 - A [LiveKit Cloud](https://cloud.livekit.io) project — grab the project URL, API key, and API
   secret from the project settings. STT/TTS ride along on this account via LiveKit Inference — no
   separate signup needed.
@@ -32,20 +54,19 @@ server/   FastAPI token endpoint + static web client (deploys to Render)
 
 ## Local development
 
+Run all three pieces in separate terminals (or backgrounded).
+
 ### 1. Voice agent worker
 
 ```bash
 cd agent
-python -m venv .venv && source .venv/bin/activate
+python3.12 -m venv .venv && source .venv/bin/activate   # needs 3.10+, see Prerequisites
 pip install -r requirements.txt
 cp .env.example .env   # fill in LIVEKIT_URL / API_KEY / API_SECRET and ANTHROPIC_API_KEY
 python agent.py dev
 ```
 
-This starts the worker in dev mode — it connects to your LiveKit Cloud project and waits for
-rooms to join.
-
-### 2. Server (token endpoint + web client)
+### 2. Server (tokens + console API + test client)
 
 ```bash
 cd server
@@ -55,73 +76,67 @@ cp .env.example .env   # fill in LIVEKIT_URL / API_KEY / API_SECRET
 uvicorn main:app --reload --port 8000
 ```
 
-Open `http://localhost:8000`, click **Connect**, allow microphone access, and talk to the agent.
+The server imports `agent/store.py` directly (it's pure stdlib, no cross-venv issues) so both
+processes read and write the same SQLite database.
+
+### 3. Console
+
+```bash
+cd console
+npm install
+npm run dev
+```
+
+Open `http://localhost:5173` — **Test Call** connects you to the agent and shows the live
+transcript with which agent (Front Desk / Scheduler / Emergency Transfer) is handling each turn;
+**Inbox** shows every past call with the full action trail and a raw-trace toggle; **Agents** lets
+you toggle which appointment types the agent can book and edit its prompts, live, no restart
+needed.
+
+(There's also a bare-bones HTML test client at `http://localhost:8000` if you just want to check
+the voice loop without the console.)
+
+## Restarting cleanly
+
+If you kill and restart the agent worker or server, **always verify by exact PID** that the old
+process actually died (`ps aux | grep agent.py`) before starting a new one — `pkill -f` has proven
+unreliable in this environment, and two workers registered against the same LiveKit project will
+cause LiveKit to randomly dispatch calls to whichever one is free, including a stale one running old
+code. This caused most of the "it's not working" debugging in this project's early sessions.
 
 ## Deploying so you can share a URL
 
 ### Agent worker → LiveKit Cloud
 
-LiveKit Cloud can host the agent worker directly, so it runs continuously without you managing a server.
-
 ```bash
 brew install livekit-cli   # installs the `lk` command
 cd agent
-lk cloud auth              # opens a browser to link your LiveKit Cloud account/project
-lk agent create            # registers the agent, generates livekit.toml + a Dockerfile
-```
-
-Set the secrets it needs (LiveKit's own `LIVEKIT_URL`/`LIVEKIT_API_KEY`/`LIVEKIT_API_SECRET` are
-injected automatically — don't set those):
-
-```bash
-lk agent update-secrets --secrets-file=.env
-```
-
-(Your local `.env` already has `ANTHROPIC_API_KEY` — that's the one that gets uploaded as a
-secret.)
-
-Check it's running:
-
-```bash
+lk cloud auth
+lk agent create             # registers the agent, generates livekit.toml + a Dockerfile
+lk agent update-secrets --secrets-file=.env   # uploads ANTHROPIC_API_KEY
 lk agent status
 lk agent logs
 ```
 
-To ship a later code change: `lk agent deploy` from the `agent/` directory.
+To ship a later code change: `lk agent deploy` from `agent/`. `livekit.toml` should be committed;
+`.env` stays out of it (already gitignored).
 
-`livekit.toml` (generated by `lk agent create`) should be committed to the repo; `.env` should
-stay out of it (already covered by `.gitignore`).
+### Server → Render
 
-### Server (token endpoint + web client) → Render
+1. Push to GitHub, then in the [Render dashboard](https://dashboard.render.com), **New > Blueprint**
+   pointed at this repo — it reads `render.yaml` at the repo root.
+2. Set `LIVEKIT_URL`, `LIVEKIT_API_KEY`, `LIVEKIT_API_SECRET` when prompted.
 
-1. Push this repo to GitHub (see below).
-2. In the [Render dashboard](https://dashboard.render.com), click **New > Blueprint**, and point it
-   at this repo — Render will read `render.yaml` at the repo root and configure the service
-   automatically (root dir `server/`, build/start commands).
-3. When prompted, set the environment variables `LIVEKIT_URL`, `LIVEKIT_API_KEY`,
-   `LIVEKIT_API_SECRET` (same values as in `server/.env`).
-4. Once deployed, Render gives you a public URL like `https://voice-agent-server.onrender.com` —
-   that's the link you share. It serves the web client and talks to your LiveKit Cloud project,
-   which in turn talks to your deployed agent worker.
+### Console
 
-Note: Render's free tier spins down after inactivity, so the first request after idling takes a
-few seconds to wake up.
+Not deployed yet — it's a local dev tool for now. If it needs to be shared, the natural next step
+is `npm run build` in `console/` and serving `console/dist` as static files from the same Render
+service (or a separate static site), pointed at the deployed server's `/api`.
 
-## How it works
+## Notes / known limitations
 
-1. The browser (served from Render) requests a LiveKit access token from the same server.
-2. It uses that token to join a LiveKit room and publish its microphone track.
-3. The agent worker (running on LiveKit Cloud) joins the same room, and its pipeline — Silero VAD
-   → Deepgram STT (via LiveKit Inference) → Claude → Inworld TTS (via LiveKit Inference) — handles
-   the conversation, including interruptions, automatically via LiveKit Agents.
-
-## Notes / future work
-
-- STT/TTS run through LiveKit Inference for now (simplest setup, no extra accounts). Swap in a
-  dedicated provider plugin (Deepgram, Cartesia, ElevenLabs, or self-hosted `faster-whisper`/
-  `Piper`) later if you need more control over cost, voice selection, or data residency — the
-  `inference.STT`/`inference.TTS` calls in `agent/agent.py` are a drop-in swap for a plugin class.
-- No persistent memory across sessions yet — each room is a fresh conversation.
-- No auth — the server issues a token to anyone who asks. Add auth before sharing this widely.
-- Chat and email channels will later share the same `Assistant` instructions/tools; keep agent
-  logic isolated in `agent/agent.py` so it can be lifted into a shared module.
+- Single location (Meridian Dental Brookline), mock PMS — no real Open Dental integration.
+- No Twilio — browser is the only "phone." No SMS/email/chat channels.
+- No auth on the console or the server's token endpoint.
+- The Console screen's coverage ribbon (locations × hours) is intentionally not built — it's a
+  multi-location comparison feature and there's only one location's worth of data to show.

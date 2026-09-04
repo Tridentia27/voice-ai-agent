@@ -1,0 +1,37 @@
+const BASE = ""; // same origin via Vite proxy in dev, same origin in prod too
+
+async function req(path, options) {
+  const res = await fetch(BASE + path, {
+    headers: { "Content-Type": "application/json" },
+    ...options,
+  });
+  if (!res.ok) {
+    const detail = await res.text().catch(() => "");
+    throw new Error(`${res.status} ${path}: ${detail}`);
+  }
+  if (res.status === 204) return null;
+  return res.json();
+}
+
+export const api = {
+  getToken: (identity, room) =>
+    req(`/token?identity=${encodeURIComponent(identity)}${room ? `&room=${encodeURIComponent(room)}` : ""}`),
+  listConversations: (params = {}) => {
+    const qs = new URLSearchParams(params).toString();
+    return req(`/api/conversations${qs ? `?${qs}` : ""}`);
+  },
+  getConversation: (id) => req(`/api/conversations/${encodeURIComponent(id)}`),
+  listAppointmentTypes: () => req("/api/appointment-types"),
+  setAppointmentTypeBookable: (code, agent_may_book) =>
+    req(`/api/appointment-types/${encodeURIComponent(code)}`, {
+      method: "PUT",
+      body: JSON.stringify({ agent_may_book }),
+    }),
+  listAgentConfigs: () => req("/api/agent-configs"),
+  publishAgentConfig: (role, instructions) =>
+    req(`/api/agent-configs/${encodeURIComponent(role)}`, {
+      method: "PUT",
+      body: JSON.stringify({ instructions }),
+    }),
+  getMetrics: () => req("/api/metrics"),
+};
