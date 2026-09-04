@@ -24,7 +24,21 @@ export default function TestCall() {
     };
   }, [conversationId, status]);
 
+  // Defensive cleanup: only matters if this component ever actually unmounts (it stays mounted
+  // across tab switches by design — see App.jsx — but Vite's hot-reload can still remount it).
+  useEffect(() => {
+    return () => {
+      roomRef.current?.disconnect();
+    };
+  }, []);
+
   const connect = async () => {
+    if (roomRef.current) {
+      // A stale connection from a previous attempt — close it before opening a new one instead
+      // of leaking it (this was causing "start call again" to silently fail).
+      await roomRef.current.disconnect();
+      roomRef.current = null;
+    }
     setStatus("connecting");
     setDetail(null);
     try {

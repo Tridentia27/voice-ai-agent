@@ -88,10 +88,20 @@ export default function App() {
               {HEADS[tab][1]}
             </p>
           </div>
-          {tab === "console" && <ConsoleScreen />}
-          {tab === "inbox" && <Inbox />}
-          {tab === "agents" && <Agents />}
-          {tab === "testcall" && <TestCall />}
+          {/* All screens stay mounted so switching tabs doesn't tear down (and re-create) the
+              TestCall screen's live LiveKit connection — only the active one is visible. */}
+          <div hidden={tab !== "console"}>
+            <ConsoleScreen />
+          </div>
+          <div hidden={tab !== "inbox"}>
+            <Inbox />
+          </div>
+          <div hidden={tab !== "agents"}>
+            <Agents />
+          </div>
+          <div hidden={tab !== "testcall"}>
+            <TestCall />
+          </div>
         </main>
       </div>
     </div>
