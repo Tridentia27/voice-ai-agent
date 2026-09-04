@@ -7,9 +7,11 @@ channels will be added later, reusing the same agent logic.
 
 - **Transport**: LiveKit Cloud (WebRTC)
 - **VAD**: Silero (bundled, runs locally in the agent worker)
-- **STT**: Deepgram (hosted)
-- **LLM**: Claude, via Anthropic API
-- **TTS**: Cartesia (hosted)
+- **STT**: Deepgram Nova-3, via [LiveKit Inference](https://docs.livekit.io/agents/models/stt/) —
+  no separate Deepgram account/key, billed through LiveKit Cloud
+- **LLM**: Claude, via Anthropic API (not available through LiveKit Inference, needs its own key)
+- **TTS**: Inworld TTS-2, via [LiveKit Inference](https://docs.livekit.io/agents/models/tts/) — no
+  separate account/key, billed through LiveKit Cloud
 - **Server**: FastAPI — issues LiveKit access tokens and serves the web client
 - **Client**: plain HTML/JS using `livekit-client`
 
@@ -24,9 +26,9 @@ server/   FastAPI token endpoint + static web client (deploys to Render)
 
 - Python 3.9+
 - A [LiveKit Cloud](https://cloud.livekit.io) project — grab the project URL, API key, and API
-  secret from the project settings.
-- API keys for [Anthropic](https://console.anthropic.com), [Deepgram](https://deepgram.com), and
-  [Cartesia](https://cartesia.ai) (each offers a free tier sufficient for testing).
+  secret from the project settings. STT/TTS ride along on this account via LiveKit Inference — no
+  separate signup needed.
+- An [Anthropic](https://console.anthropic.com) API key, for the LLM.
 
 ## Local development
 
@@ -36,8 +38,7 @@ server/   FastAPI token endpoint + static web client (deploys to Render)
 cd agent
 python -m venv .venv && source .venv/bin/activate
 pip install -r requirements.txt
-cp .env.example .env   # fill in LIVEKIT_URL / API_KEY / API_SECRET, ANTHROPIC_API_KEY,
-                        # DEEPGRAM_API_KEY, CARTESIA_API_KEY
+cp .env.example .env   # fill in LIVEKIT_URL / API_KEY / API_SECRET and ANTHROPIC_API_KEY
 python agent.py dev
 ```
 
@@ -76,8 +77,8 @@ injected automatically — don't set those):
 lk agent update-secrets --secrets-file=.env
 ```
 
-(Your local `.env` already has `ANTHROPIC_API_KEY`, `DEEPGRAM_API_KEY`, `CARTESIA_API_KEY` — those
-are the ones that get uploaded as secrets.)
+(Your local `.env` already has `ANTHROPIC_API_KEY` — that's the one that gets uploaded as a
+secret.)
 
 Check it's running:
 
@@ -111,14 +112,15 @@ few seconds to wake up.
 1. The browser (served from Render) requests a LiveKit access token from the same server.
 2. It uses that token to join a LiveKit room and publish its microphone track.
 3. The agent worker (running on LiveKit Cloud) joins the same room, and its pipeline — Silero VAD
-   → Deepgram STT → Claude → Cartesia TTS — handles the conversation, including interruptions,
-   automatically via LiveKit Agents.
+   → Deepgram STT (via LiveKit Inference) → Claude → Inworld TTS (via LiveKit Inference) — handles
+   the conversation, including interruptions, automatically via LiveKit Agents.
 
 ## Notes / future work
 
-- STT and TTS are hosted for now. Swap in `faster-whisper` (self-hosted STT) or `Piper`/`Coqui`
-  (self-hosted TTS) later if cost or data-privacy requirements call for it — the plugin interface
-  in `agent/agent.py` is a drop-in swap.
+- STT/TTS run through LiveKit Inference for now (simplest setup, no extra accounts). Swap in a
+  dedicated provider plugin (Deepgram, Cartesia, ElevenLabs, or self-hosted `faster-whisper`/
+  `Piper`) later if you need more control over cost, voice selection, or data residency — the
+  `inference.STT`/`inference.TTS` calls in `agent/agent.py` are a drop-in swap for a plugin class.
 - No persistent memory across sessions yet — each room is a fresh conversation.
 - No auth — the server issues a token to anyone who asks. Add auth before sharing this widely.
 - Chat and email channels will later share the same `Assistant` instructions/tools; keep agent

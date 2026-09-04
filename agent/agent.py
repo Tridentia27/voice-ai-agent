@@ -1,8 +1,8 @@
 import logging
 
 from dotenv import load_dotenv
-from livekit.agents import Agent, AgentSession, JobContext, WorkerOptions, cli
-from livekit.plugins import anthropic, cartesia, deepgram, silero
+from livekit.agents import Agent, AgentSession, JobContext, WorkerOptions, cli, inference
+from livekit.plugins import anthropic, silero
 
 load_dotenv()
 logger = logging.getLogger("voice-agent")
@@ -24,9 +24,11 @@ async def entrypoint(ctx: JobContext):
 
     session = AgentSession(
         vad=silero.VAD.load(),
-        stt=deepgram.STT(model="nova-2"),
+        # STT/TTS run through LiveKit Inference: billed via LiveKit Cloud, no separate
+        # provider account/API key needed.
+        stt=inference.STT(model="deepgram/nova-3", language="en"),
         llm=anthropic.LLM(model="claude-sonnet-4-5"),
-        tts=cartesia.TTS(),
+        tts=inference.TTS(model="inworld/inworld-tts-2", voice="Ashley", language="en"),
     )
 
     await session.start(agent=Assistant(), room=ctx.room)
