@@ -27,7 +27,7 @@ async def entrypoint(ctx: JobContext):
         # STT/TTS run through LiveKit Inference: billed via LiveKit Cloud, no separate
         # provider account/API key needed.
         stt=inference.STT(model="deepgram/nova-3", language="en"),
-        llm=anthropic.LLM(model="claude-sonnet-4-5"),
+        llm=anthropic.LLM(model="claude-sonnet-5"),
         tts=inference.TTS(model="inworld/inworld-tts-2", voice="Ashley", language="en"),
     )
 
