@@ -1,0 +1,467 @@
+"""The dental front-desk agents: multi-agent handoff structure using LiveKit's native
+agent-handoff primitive (Agent -> Agent, with shared chat context).
+
+FrontDeskAgent  — greets, answers FAQ/insurance/fee questions, runs triage, routes to booking.
+SchedulerAgent  — patient lookup/create, availability, book/reschedule/cancel, list appointments.
+EmergencyTransferAgent — reached only via a deterministic handoff when triage returns EMERGENT.
+                          Has zero booking tools: the "no booking after EMERGENT" rule from the
+                          PRD is enforced structurally (the tools don't exist on this agent) rather
+                          than by a runtime flag the model could talk its way around.
+"""
+
+from __future__ import annotations
+
+from datetime import date, datetime
+from typing import Literal, Optional
+
+from livekit.agents import Agent, RunContext, function_tool
+from livekit.agents.llm import ToolError
+
+import store
+import triage
+
+
+class SharedState:
+    """Carried across handoffs within one call — conversation id and the identified patient."""
+
+    def __init__(self, conversation_id: str):
+        self.conversation_id = conversation_id
+        self.matched_patient_id: Optional[int] = None
+
+
+def _fmt_dt(dt: datetime) -> str:
+    return dt.strftime("%a %b %-d at %-I:%M %p")
+
+
+def _record(shared: SharedState, tool: str, args: dict, status: str, detail: str) -> None:
+    store.add_action(shared.conversation_id, tool, args, status, detail)
+
+
+async def _do_classify_urgency(shared: SharedState, symptoms_description: str) -> triage.Triage:
+    result = await triage.classify_urgency(shared.conversation_id, symptoms_description)
+    _record(
+        shared,
+        "classify_urgency",
+        {"symptoms_description": symptoms_description},
+        "ok",
+        f"{result.level} ({result.decided_by}: {result.matched_rule})",
+    )
+    return result
+
+
+def _do_check_insurance(shared: SharedState, carrier_name: str) -> str:
+    in_network = store.check_insurance_participation(carrier_name)
+    _record(shared, "check_insurance_participation", {"carrier_name": carrier_name}, "ok", str(in_network))
+    return f"{'In network' if in_network else 'Not confirmed in network'} with {carrier_name} at this location."
+
+
+def _do_get_fee_range(shared: SharedState, procedure: str) -> str:
+    rng = store.get_fee_range(procedure)
+    _record(shared, "get_fee_range", {"procedure": procedure}, "ok", str(rng))
+    if rng is None:
+        return "No standard range on file for that procedure. Offer a treatment coordinator callback."
+    return f"Typically between ${rng[0]} and ${rng[1]}. Always offer a treatment coordinator callback for an exact figure."
+
+
+def _do_request_callback(shared: SharedState, reason: str, best_number: str, preferred_time: Optional[str]) -> str:
+    store.flag_needs_human(shared.conversation_id)
+    _record(
+        shared,
+        "request_callback",
+        {"reason": reason, "best_number": best_number, "preferred_time": preferred_time},
+        "ok",
+        f"Callback requested: {reason}",
+    )
+    return "Callback request recorded. Let the caller know the front desk will call them back."
+
+
+def _do_transfer_to_human(shared: SharedState, reason: str, target: str) -> str:
+    store.flag_needs_human(shared.conversation_id)
+    _record(shared, "transfer_to_human", {"reason": reason, "target": target}, "ok", f"Escalated to {target}: {reason}")
+    return (
+        f"Escalation logged for {target}. Tell the caller a team member will reach out shortly, "
+        "since this demo can't place a real transfer."
+    )
+
+
+def _do_end_conversation(shared: SharedState, outcome: str, summary: str) -> str:
+    store.end_conversation(shared.conversation_id, outcome, summary)
+    _record(shared, "end_conversation", {"outcome": outcome}, "ok", summary)
+    return "Conversation closed."
+
+
+FRONT_DESK_INSTRUCTIONS = """You are the AI front desk for Meridian Dental Brookline, answering the phone by voice.
+
+Keep every response short, conversational and spoken-friendly: one question per turn, no lists, no
+markdown, no reading back dates of birth or phone numbers digit by digit.
+
+You handle greetings, FAQ, insurance participation and typical-fee questions, and emergency triage.
+As soon as the caller wants to book, reschedule, cancel, or check an appointment, call start_booking
+to hand off to the scheduling assistant — don't try to look up patients or appointments yourself.
+
+Hard limits: you cannot see medical history or clinical notes. You never diagnose. You never state a
+patient-specific out-of-pocket cost — only typical ranges, always followed by an offer for the
+treatment coordinator to call back with an exact figure. Any mention of a root canal, implant, or a
+crown combined with another procedure gets a callback offer.
+
+Whenever a caller describes pain, swelling, bleeding, trauma, or a lost tooth, call classify_urgency
+before doing anything else and follow its result exactly — you do not decide emergency status
+yourself, and if it hands off to another agent, that agent takes it from there.
+
+If the caller asks for a person or the front desk, use transfer_to_human rather than continuing to chat.
+
+End the call by calling end_conversation with a short two-sentence summary and an outcome, after
+saying goodbye out loud — only do this if the call never moved to booking."""
+
+
+class FrontDeskAgent(Agent):
+    def __init__(self, shared: SharedState, chat_ctx=None):
+        super().__init__(instructions=FRONT_DESK_INSTRUCTIONS, chat_ctx=chat_ctx)
+        self.shared = shared
+
+    @function_tool()
+    async def check_insurance_participation(self, context: RunContext, carrier_name: str) -> str:
+        """Say whether this location is in network with the named insurance carrier. Does not check
+        the caller's individual eligibility or benefits.
+
+        Args:
+            carrier_name: The insurance carrier's name as the caller said it.
+        """
+        return _do_check_insurance(self.shared, carrier_name)
+
+    @function_tool()
+    async def get_fee_range(self, context: RunContext, procedure: str) -> str:
+        """Give the typical fee range for a common procedure, for patients without insurance. Always
+        say 'typically' and offer a treatment coordinator callback for an exact figure.
+
+        Args:
+            procedure: The procedure name, e.g. "crown", "cleaning", "extraction".
+        """
+        return _do_get_fee_range(self.shared, procedure)
+
+    @function_tool()
+    async def classify_urgency(self, context: RunContext, symptoms_description: str):
+        """Classify a dental complaint as EMERGENT, URGENT or ROUTINE. Call this before booking
+        whenever the caller describes pain, swelling, bleeding, trauma or a lost tooth.
+
+        Args:
+            symptoms_description: The caller's description of their symptoms, in their own words.
+        """
+        result = await _do_classify_urgency(self.shared, symptoms_description)
+        if result.level == "EMERGENT":
+            return EmergencyTransferAgent(self.shared, chat_ctx=self.chat_ctx), None
+        return f"Triage level: {result.level}. {result.instruction}"
+
+    @function_tool()
+    async def start_booking(self, context: RunContext):
+        """Hand off to the scheduling assistant to look up or create the patient and book,
+        reschedule, cancel, or list appointments. Call this as soon as the caller wants to do any
+        of those things."""
+        return SchedulerAgent(self.shared, chat_ctx=self.chat_ctx), "Sure, let me pull that up."
+
+    @function_tool()
+    async def transfer_to_human(
+        self, context: RunContext, reason: str, target: Literal["front_desk", "on_call_clinical", "practice_manager"]
+    ) -> str:
+        """Hand the caller to a person. This demo has no real phone transfer wired up — it records
+        the escalation and flags the conversation for a human to call the caller back.
+
+        Args:
+            reason: Why the caller needs a human.
+            target: Which escalation target this should go to.
+        """
+        return _do_transfer_to_human(self.shared, reason, target)
+
+    @function_tool()
+    async def request_callback(
+        self, context: RunContext, reason: str, best_number: str, preferred_time: Optional[str] = None
+    ) -> str:
+        """Record a request for the front desk to call the patient back.
+
+        Args:
+            reason: What the callback is about.
+            best_number: Best phone number to reach the caller.
+            preferred_time: Caller's preferred callback time, if given.
+        """
+        return _do_request_callback(self.shared, reason, best_number, preferred_time)
+
+    @function_tool()
+    async def end_conversation(
+        self,
+        context: RunContext,
+        outcome: Literal["answered", "escalated", "callback", "abandoned"],
+        summary: str,
+    ) -> str:
+        """End the conversation after saying goodbye. Summarise in two sentences without any dates
+        of birth, member IDs or phone numbers.
+
+        Args:
+            outcome: The overall outcome of this call.
+            summary: A short, PHI-free summary of what happened.
+        """
+        return _do_end_conversation(self.shared, outcome, summary)
+
+
+SCHEDULER_INSTRUCTIONS = """You are the scheduling assistant for Meridian Dental Brookline, continuing
+a call that was just handed to you. Keep responses short, conversational and spoken-friendly: one
+question per turn, no lists, no markdown, no reading back dates of birth or phone numbers digit by digit.
+
+Identify the patient (lookup_patient, or create_patient for a new patient) before booking anything.
+When offering appointment slots, offer exactly two at a time. If both are declined, ask what day or
+time of day works before calling get_availability again.
+
+If the caller describes pain, swelling, bleeding, trauma, or a lost tooth at any point, call
+classify_urgency before continuing with booking and follow its result exactly.
+
+End every call by calling end_conversation with a short two-sentence summary and an outcome, after
+saying goodbye out loud."""
+
+
+class SchedulerAgent(Agent):
+    def __init__(self, shared: SharedState, chat_ctx=None):
+        super().__init__(instructions=SCHEDULER_INSTRUCTIONS, chat_ctx=chat_ctx)
+        self.shared = shared
+
+    @function_tool()
+    async def lookup_patient(
+        self, context: RunContext, first_name: str, last_name: str, date_of_birth: str
+    ) -> str:
+        """Find an existing patient by first name, last name and date of birth (YYYY-MM-DD).
+        Confirm identity with a yes/no question if needed — never read the date of birth back.
+
+        Args:
+            first_name: Patient's first name.
+            last_name: Patient's last name.
+            date_of_birth: Patient's date of birth, formatted YYYY-MM-DD.
+        """
+        matches = store.find_patients(first_name, last_name, date_of_birth)
+        if len(matches) == 1:
+            self.shared.matched_patient_id = matches[0].id
+            detail = f"Matched patient #{matches[0].id} ({first_name} {last_name[0]}.)"
+            _record(self.shared, "lookup_patient", {"first_name": first_name, "last_name": last_name}, "ok", detail)
+            return f"Found the patient on file. {detail}."
+        if len(matches) == 0:
+            _record(self.shared, "lookup_patient", {"first_name": first_name, "last_name": last_name}, "ok", "No match")
+            return "No matching patient found. Offer to create a new patient record or transfer to the front desk."
+        _record(self.shared, "lookup_patient", {"first_name": first_name, "last_name": last_name}, "ok", f"{len(matches)} matches")
+        return f"Found {len(matches)} possible matches. Ask a clarifying question before proceeding."
+
+    @function_tool()
+    async def create_patient(
+        self,
+        context: RunContext,
+        first_name: str,
+        last_name: str,
+        date_of_birth: str,
+        mobile_phone: str,
+        email: Optional[str] = None,
+        insurance_carrier: Optional[str] = None,
+    ) -> str:
+        """Create a new patient record. Only call after the caller confirmed the spelling of their
+        last name and their phone number.
+
+        Args:
+            first_name: Patient's first name.
+            last_name: Patient's last name.
+            date_of_birth: Patient's date of birth, formatted YYYY-MM-DD.
+            mobile_phone: Patient's mobile phone number.
+            email: Patient's email address, if given.
+            insurance_carrier: Patient's insurance carrier, if given.
+        """
+        patient_id = store.create_patient(first_name, last_name, date_of_birth, mobile_phone, email, insurance_carrier)
+        self.shared.matched_patient_id = patient_id
+        _record(
+            self.shared,
+            "create_patient",
+            {"first_name": first_name, "last_name": last_name},
+            "ok",
+            f"Created patient #{patient_id} ({first_name} {last_name})",
+        )
+        return f"New patient record created (#{patient_id})."
+
+    @function_tool()
+    async def get_availability(
+        self,
+        context: RunContext,
+        appointment_type: Literal["D0150", "D0140", "D1110", "D1120"],
+        earliest_date: str,
+        latest_date: str,
+        time_of_day: str = "any",
+    ) -> str:
+        """Find open appointment slots for a bookable appointment type. Returns up to 4 slots — offer
+        the caller two at a time. D0150 = new-patient comprehensive exam, D0140 = limited/urgent
+        exam, D1110 = adult cleaning, D1120 = child cleaning.
+
+        Args:
+            appointment_type: The appointment type code to search for.
+            earliest_date: Earliest date to search, formatted YYYY-MM-DD.
+            latest_date: Latest date to search, formatted YYYY-MM-DD.
+            time_of_day: One of "morning", "afternoon" or "any". Use "any" if the caller has no
+                preference.
+        """
+        normalized_tod = time_of_day if time_of_day in ("morning", "afternoon") else "any"
+        slots = store.compute_slots(
+            appointment_type, date.fromisoformat(earliest_date), date.fromisoformat(latest_date), normalized_tod
+        )
+        _record(self.shared, "get_availability", {"appointment_type": appointment_type}, "ok", f"{len(slots)} slots found")
+        if not slots:
+            return "No availability found in that window. Ask if a wider date range works."
+        lines = [f"- slot_id={s.slot_id}: {_fmt_dt(s.start_at)} with {s.provider_name}" for s in slots]
+        return "Available slots (use the slot_id exactly when booking):\n" + "\n".join(lines)
+
+    @function_tool()
+    async def book_appointment(
+        self,
+        context: RunContext,
+        slot_id: str,
+        appointment_type: Literal["D0150", "D0140", "D1110", "D1120"],
+        note: str = "",
+    ) -> str:
+        """Book the appointment for the current patient. Re-verifies the slot is still open — if it
+        comes back taken, apologise and offer the next slot. Requires a patient to already be looked
+        up or created this call.
+
+        Args:
+            slot_id: The exact slot_id string returned by get_availability.
+            appointment_type: The appointment type code being booked.
+            note: Optional short note about the visit.
+        """
+        if self.shared.matched_patient_id is None:
+            raise ToolError("No patient is identified yet. Call lookup_patient or create_patient first.")
+        try:
+            result = store.book_appointment(self.shared.matched_patient_id, slot_id, appointment_type, note)
+        except store.SlotTaken:
+            _record(self.shared, "book_appointment", {"slot_id": slot_id}, "error", "Slot taken")
+            raise ToolError("That slot was just taken. Apologise and call get_availability again for a new option.")
+        _record(
+            self.shared,
+            "book_appointment",
+            {"slot_id": slot_id, "appointment_type": appointment_type},
+            "ok",
+            f"Appointment #{result['appointment_id']}: {result['appt_type_name']} with "
+            f"{result['provider_name']} at {result['start_at']}",
+        )
+        return (
+            f"Booked. Appointment #{result['appointment_id']} with {result['provider_name']} at "
+            f"{_fmt_dt(datetime.fromisoformat(result['start_at']))}. A confirmation text will be sent "
+            "if a mobile number is on file."
+        )
+
+    @function_tool()
+    async def reschedule_appointment(self, context: RunContext, appointment_id: int, new_slot_id: str) -> str:
+        """Move an existing appointment to a new slot. Read back and confirm the current appointment
+        details with the caller before calling this.
+
+        Args:
+            appointment_id: The existing appointment's id.
+            new_slot_id: The new slot_id string returned by get_availability.
+        """
+        try:
+            result = store.reschedule_appointment(appointment_id, new_slot_id)
+        except store.SlotTaken:
+            _record(self.shared, "reschedule_appointment", {"appointment_id": appointment_id}, "error", "Slot taken")
+            raise ToolError("That slot was just taken. Apologise and offer a different one.")
+        except ValueError as e:
+            raise ToolError(str(e))
+        _record(
+            self.shared,
+            "reschedule_appointment",
+            {"appointment_id": appointment_id},
+            "ok",
+            f"Moved to {result['start_at']} with {result['provider_name']}",
+        )
+        return f"Done — moved to {_fmt_dt(datetime.fromisoformat(result['start_at']))} with {result['provider_name']}."
+
+    @function_tool()
+    async def cancel_appointment(self, context: RunContext, appointment_id: int, reason: str) -> str:
+        """Cancel an existing appointment. Confirm with the caller first. Never quote a cancellation fee.
+
+        Args:
+            appointment_id: The appointment's id to cancel.
+            reason: Caller's stated reason for cancelling.
+        """
+        store.cancel_appointment(appointment_id, reason)
+        _record(self.shared, "cancel_appointment", {"appointment_id": appointment_id}, "ok", f"Cancelled: {reason}")
+        return "Cancelled."
+
+    @function_tool()
+    async def list_appointments(self, context: RunContext) -> str:
+        """List the current patient's upcoming appointments. Requires a patient to already be looked
+        up or created this call."""
+        if self.shared.matched_patient_id is None:
+            raise ToolError("No patient is identified yet. Call lookup_patient or create_patient first.")
+        appts = store.list_appointments(self.shared.matched_patient_id)
+        _record(self.shared, "list_appointments", {}, "ok", f"{len(appts)} upcoming")
+        if not appts:
+            return "No upcoming appointments found."
+        lines = [
+            f"- #{a['id']}: {a['appt_type_name']} with {a['provider_name']} at "
+            f"{_fmt_dt(datetime.fromisoformat(a['start_at']))}"
+            for a in appts
+        ]
+        return "Upcoming appointments:\n" + "\n".join(lines)
+
+    @function_tool()
+    async def check_insurance_participation(self, context: RunContext, carrier_name: str) -> str:
+        """Say whether this location is in network with the named insurance carrier.
+
+        Args:
+            carrier_name: The insurance carrier's name as the caller said it.
+        """
+        return _do_check_insurance(self.shared, carrier_name)
+
+    @function_tool()
+    async def get_fee_range(self, context: RunContext, procedure: str) -> str:
+        """Give the typical fee range for a common procedure. Always say 'typically' and offer a
+        treatment coordinator callback for an exact figure.
+
+        Args:
+            procedure: The procedure name, e.g. "crown", "cleaning", "extraction".
+        """
+        return _do_get_fee_range(self.shared, procedure)
+
+    @function_tool()
+    async def classify_urgency(self, context: RunContext, symptoms_description: str):
+        """Classify a dental complaint as EMERGENT, URGENT or ROUTINE. Call this immediately if the
+        caller describes pain, swelling, bleeding, trauma or a lost tooth, even mid-booking.
+
+        Args:
+            symptoms_description: The caller's description of their symptoms, in their own words.
+        """
+        result = await _do_classify_urgency(self.shared, symptoms_description)
+        if result.level == "EMERGENT":
+            return EmergencyTransferAgent(self.shared, chat_ctx=self.chat_ctx), None
+        return f"Triage level: {result.level}. {result.instruction}"
+
+    @function_tool()
+    async def end_conversation(
+        self,
+        context: RunContext,
+        outcome: Literal["booked", "rescheduled", "cancelled", "callback", "abandoned"],
+        summary: str,
+    ) -> str:
+        """End the conversation after saying goodbye. Summarise in two sentences without any dates of
+        birth, member IDs or phone numbers.
+
+        Args:
+            outcome: The overall outcome of this call.
+            summary: A short, PHI-free summary of what happened.
+        """
+        return _do_end_conversation(self.shared, outcome, summary)
+
+
+class EmergencyTransferAgent(Agent):
+    """Reached only via handoff when triage returns EMERGENT. Deliberately has no booking tools at
+    all — the PRD requires that no booking tool be callable for the rest of the call once EMERGENT
+    fires, and a hard structural boundary (tools that don't exist) is a stronger guarantee than a
+    runtime check the model could route around."""
+
+    def __init__(self, shared: SharedState, chat_ctx=None):
+        super().__init__(instructions="Stay silent; on_enter handles this call deterministically.", chat_ctx=chat_ctx)
+        self.shared = shared
+
+    async def on_enter(self) -> None:
+        store.add_turn(self.shared.conversation_id, "agent", triage.EMERGENT_SCRIPT)
+        await self.session.say(triage.EMERGENT_SCRIPT, allow_interruptions=False)
+        _do_transfer_to_human(self.shared, "EMERGENT triage", "on_call_clinical")
+        _do_end_conversation(self.shared, "escalated", "Emergency triage — transferred to on-call clinical.")

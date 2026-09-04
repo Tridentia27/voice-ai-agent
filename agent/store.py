@@ -1,0 +1,424 @@
+"""Local SQLite-backed mock PMS + conversation recorder.
+
+Stands in for Open Dental (which needs a real practice account and developer
+key we don't have) and for the Postgres schema described in the architecture
+doc. Same shape, same tool contracts — swap this module out later for a real
+PMS adapter without touching the agent's tool-calling logic.
+"""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+from contextlib import contextmanager
+from dataclasses import dataclass
+from datetime import date, datetime, timedelta
+from pathlib import Path
+
+DB_PATH = Path(__file__).parent / "squawkvoice.db"
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS patients (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    first_name TEXT NOT NULL,
+    last_name TEXT NOT NULL,
+    date_of_birth TEXT NOT NULL,
+    mobile_phone TEXT,
+    email TEXT,
+    insurance_carrier TEXT
+);
+
+CREATE TABLE IF NOT EXISTS providers (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT NOT NULL,
+    credential TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS appointment_types (
+    code TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    minutes INTEGER NOT NULL,
+    provider_class TEXT NOT NULL,
+    agent_may_book INTEGER NOT NULL DEFAULT 0,
+    is_urgent_slot INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS appointments (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    patient_id INTEGER NOT NULL REFERENCES patients(id),
+    provider_id INTEGER NOT NULL REFERENCES providers(id),
+    appt_type_code TEXT NOT NULL REFERENCES appointment_types(code),
+    start_at TEXT NOT NULL,
+    end_at TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'scheduled',
+    note TEXT
+);
+
+CREATE TABLE IF NOT EXISTS conversations (
+    id TEXT PRIMARY KEY,
+    channel TEXT NOT NULL DEFAULT 'voice',
+    started_at TEXT NOT NULL,
+    ended_at TEXT,
+    outcome TEXT,
+    summary TEXT,
+    needs_human INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS turns (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    conversation_id TEXT NOT NULL REFERENCES conversations(id),
+    seq INTEGER NOT NULL,
+    speaker TEXT NOT NULL,
+    text TEXT NOT NULL,
+    at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS actions (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    conversation_id TEXT NOT NULL REFERENCES conversations(id),
+    tool TEXT NOT NULL,
+    args TEXT,
+    result_status TEXT NOT NULL,
+    detail TEXT,
+    at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS triage_events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    conversation_id TEXT NOT NULL REFERENCES conversations(id),
+    utterance TEXT NOT NULL,
+    level TEXT NOT NULL,
+    matched_rule TEXT,
+    decided_by TEXT NOT NULL,
+    at TEXT NOT NULL
+);
+"""
+
+
+@contextmanager
+def _conn():
+    conn = sqlite3.connect(DB_PATH)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA foreign_keys = ON")
+    try:
+        yield conn
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def init_db() -> None:
+    fresh = not DB_PATH.exists()
+    with _conn() as c:
+        c.executescript(SCHEMA)
+        if fresh:
+            _seed(c)
+
+
+def _seed(c: sqlite3.Connection) -> None:
+    c.execute("INSERT INTO providers (name, credential) VALUES ('Dr. Okafor', 'DDS')")
+    c.execute("INSERT INTO providers (name, credential) VALUES ('Kayla R.', 'RDH')")
+
+    appt_types = [
+        ("D0150", "Comprehensive exam — new patient", 60, "DDS", 1, 0),
+        ("D0140", "Limited exam — problem focused", 30, "DDS", 1, 1),
+        ("D1110", "Prophylaxis — adult", 60, "RDH", 1, 0),
+        ("D1120", "Prophylaxis — child", 40, "RDH", 1, 0),
+        ("D4341", "Scaling & root planing — quadrant", 60, "RDH", 0, 0),
+        ("D2740", "Crown — porcelain/ceramic", 90, "DDS", 0, 0),
+        ("D7140", "Extraction — erupted tooth", 45, "DDS", 0, 0),
+    ]
+    c.executemany(
+        "INSERT INTO appointment_types (code, name, minutes, provider_class, agent_may_book, is_urgent_slot) "
+        "VALUES (?, ?, ?, ?, ?, ?)",
+        appt_types,
+    )
+
+    patients = [
+        ("Dennis", "Whorley", "1978-03-04", "+16175550142", None, "Delta Dental PPO"),
+        ("Marisol", "Vega", "1990-05-12", "+16175550143", None, "Delta Dental PPO"),
+        ("Alicia", "Chen", "1985-11-02", "+16175550144", "a.chen@example.com", None),
+    ]
+    c.executemany(
+        "INSERT INTO patients (first_name, last_name, date_of_birth, mobile_phone, email, insurance_carrier) "
+        "VALUES (?, ?, ?, ?, ?, ?)",
+        patients,
+    )
+
+    # A couple of pre-existing bookings so availability isn't wide open.
+    okafor_id, kayla_id = 1, 2
+    tomorrow = (date.today() + timedelta(days=1)).isoformat()
+    c.execute(
+        "INSERT INTO appointments (patient_id, provider_id, appt_type_code, start_at, end_at, status) "
+        "VALUES (1, ?, 'D1110', ?, ?, 'scheduled')",
+        (kayla_id, f"{tomorrow}T09:00:00", f"{tomorrow}T10:00:00"),
+    )
+    c.execute(
+        "INSERT INTO appointments (patient_id, provider_id, appt_type_code, start_at, end_at, status) "
+        "VALUES (2, ?, 'D0150', ?, ?, 'scheduled')",
+        (okafor_id, f"{tomorrow}T10:00:00", f"{tomorrow}T11:00:00"),
+    )
+
+
+# ─── patients ───────────────────────────────────────────────────────────────
+
+
+@dataclass
+class PatientMatch:
+    id: int
+    first_name: str
+    last_name: str
+    insurance_carrier: str | None
+
+
+def find_patients(first_name: str, last_name: str, date_of_birth: str) -> list[PatientMatch]:
+    with _conn() as c:
+        rows = c.execute(
+            "SELECT id, first_name, last_name, insurance_carrier FROM patients "
+            "WHERE lower(first_name) = lower(?) AND lower(last_name) = lower(?) AND date_of_birth = ?",
+            (first_name, last_name, date_of_birth),
+        ).fetchall()
+    return [PatientMatch(r["id"], r["first_name"], r["last_name"], r["insurance_carrier"]) for r in rows][:3]
+
+
+def create_patient(
+    first_name: str,
+    last_name: str,
+    date_of_birth: str,
+    mobile_phone: str,
+    email: str | None = None,
+    insurance_carrier: str | None = None,
+) -> int:
+    with _conn() as c:
+        cur = c.execute(
+            "INSERT INTO patients (first_name, last_name, date_of_birth, mobile_phone, email, insurance_carrier) "
+            "VALUES (?, ?, ?, ?, ?, ?)",
+            (first_name, last_name, date_of_birth, mobile_phone, email, insurance_carrier),
+        )
+        return cur.lastrowid
+
+
+# ─── appointment types / availability ──────────────────────────────────────
+
+
+def get_appointment_type(code: str) -> sqlite3.Row | None:
+    with _conn() as c:
+        return c.execute("SELECT * FROM appointment_types WHERE code = ?", (code,)).fetchone()
+
+
+BUSINESS_START_HOUR = 8
+BUSINESS_END_HOUR = 17
+
+
+@dataclass
+class Slot:
+    slot_id: str
+    start_at: datetime
+    provider_name: str
+
+
+def compute_slots(appt_type_code: str, earliest: date, latest: date, time_of_day: str = "any", limit: int = 4) -> list[Slot]:
+    appt_type = get_appointment_type(appt_type_code)
+    if appt_type is None:
+        return []
+    duration = timedelta(minutes=appt_type["minutes"])
+
+    with _conn() as c:
+        provider = c.execute(
+            "SELECT * FROM providers WHERE credential = ?", (appt_type["provider_class"],)
+        ).fetchone()
+        if provider is None:
+            return []
+        existing = c.execute(
+            "SELECT start_at, end_at FROM appointments WHERE provider_id = ? AND status = 'scheduled'",
+            (provider["id"],),
+        ).fetchall()
+    busy = [(datetime.fromisoformat(r["start_at"]), datetime.fromisoformat(r["end_at"])) for r in existing]
+
+    slots: list[Slot] = []
+    day = earliest
+    while day <= latest and len(slots) < limit:
+        if day.weekday() < 5:  # Mon-Fri
+            cursor = datetime.combine(day, datetime.min.time()).replace(hour=BUSINESS_START_HOUR)
+            end_of_day = datetime.combine(day, datetime.min.time()).replace(hour=BUSINESS_END_HOUR)
+            while cursor + duration <= end_of_day and len(slots) < limit:
+                if time_of_day == "morning" and cursor.hour >= 12:
+                    cursor += duration
+                    continue
+                if time_of_day == "afternoon" and cursor.hour < 12:
+                    cursor += duration
+                    continue
+                conflict = any(cursor < b_end and cursor + duration > b_start for b_start, b_end in busy)
+                if not conflict:
+                    slot_id = f"{provider['id']}|{cursor.isoformat()}"
+                    slots.append(Slot(slot_id, cursor, provider["name"]))
+                cursor += duration
+        day += timedelta(days=1)
+    return slots
+
+
+class SlotTaken(Exception):
+    pass
+
+
+def _parse_slot(slot_id: str, duration_minutes: int) -> tuple[int, datetime, datetime]:
+    provider_id_s, start_s = slot_id.split("|", 1)
+    start_at = datetime.fromisoformat(start_s)
+    end_at = start_at + timedelta(minutes=duration_minutes)
+    return int(provider_id_s), start_at, end_at
+
+
+def book_appointment(patient_id: int, slot_id: str, appt_type_code: str, note: str = "") -> dict:
+    appt_type = get_appointment_type(appt_type_code)
+    if appt_type is None or not appt_type["agent_may_book"]:
+        raise ValueError(f"appointment type {appt_type_code} is not bookable by the agent")
+    provider_id, start_at, end_at = _parse_slot(slot_id, appt_type["minutes"])
+
+    with _conn() as c:
+        conflict = c.execute(
+            "SELECT 1 FROM appointments WHERE provider_id = ? AND status = 'scheduled' "
+            "AND start_at < ? AND end_at > ?",
+            (provider_id, end_at.isoformat(), start_at.isoformat()),
+        ).fetchone()
+        if conflict:
+            raise SlotTaken(slot_id)
+        cur = c.execute(
+            "INSERT INTO appointments (patient_id, provider_id, appt_type_code, start_at, end_at, status, note) "
+            "VALUES (?, ?, ?, ?, ?, 'scheduled', ?)",
+            (patient_id, provider_id, appt_type_code, start_at.isoformat(), end_at.isoformat(), note),
+        )
+        provider = c.execute("SELECT name FROM providers WHERE id = ?", (provider_id,)).fetchone()
+        return {
+            "appointment_id": cur.lastrowid,
+            "start_at": start_at.isoformat(),
+            "provider_name": provider["name"],
+            "appt_type_name": appt_type["name"],
+        }
+
+
+def reschedule_appointment(appointment_id: int, new_slot_id: str) -> dict:
+    with _conn() as c:
+        appt = c.execute("SELECT * FROM appointments WHERE id = ?", (appointment_id,)).fetchone()
+        if appt is None:
+            raise ValueError("appointment not found")
+        appt_type = get_appointment_type(appt["appt_type_code"])
+        provider_id, start_at, end_at = _parse_slot(new_slot_id, appt_type["minutes"])
+        conflict = c.execute(
+            "SELECT 1 FROM appointments WHERE provider_id = ? AND status = 'scheduled' AND id != ? "
+            "AND start_at < ? AND end_at > ?",
+            (provider_id, appointment_id, end_at.isoformat(), start_at.isoformat()),
+        ).fetchone()
+        if conflict:
+            raise SlotTaken(new_slot_id)
+        c.execute(
+            "UPDATE appointments SET provider_id = ?, start_at = ?, end_at = ? WHERE id = ?",
+            (provider_id, start_at.isoformat(), end_at.isoformat(), appointment_id),
+        )
+        provider = c.execute("SELECT name FROM providers WHERE id = ?", (provider_id,)).fetchone()
+        return {"appointment_id": appointment_id, "start_at": start_at.isoformat(), "provider_name": provider["name"]}
+
+
+def cancel_appointment(appointment_id: int, reason: str) -> None:
+    with _conn() as c:
+        c.execute(
+            "UPDATE appointments SET status = 'cancelled', note = ? WHERE id = ?",
+            (reason, appointment_id),
+        )
+
+
+def list_appointments(patient_id: int) -> list[dict]:
+    now = datetime.now().isoformat()
+    with _conn() as c:
+        rows = c.execute(
+            "SELECT a.id, a.start_at, a.appt_type_code, t.name AS appt_type_name, p.name AS provider_name "
+            "FROM appointments a "
+            "JOIN appointment_types t ON t.code = a.appt_type_code "
+            "JOIN providers p ON p.id = a.provider_id "
+            "WHERE a.patient_id = ? AND a.status = 'scheduled' AND a.start_at >= ? "
+            "ORDER BY a.start_at",
+            (patient_id, now),
+        ).fetchall()
+    return [dict(r) for r in rows]
+
+
+# ─── insurance / fees (static demo tables) ─────────────────────────────────
+
+IN_NETWORK_CARRIERS = {"delta dental ppo", "cigna", "aetna", "metlife"}
+
+FEE_RANGES = {
+    "crown": (1150, 1400),
+    "exam": (85, 150),
+    "cleaning": (110, 180),
+    "extraction": (200, 450),
+    "root canal": (900, 1600),
+}
+
+
+def check_insurance_participation(carrier_name: str) -> bool:
+    return carrier_name.strip().lower() in IN_NETWORK_CARRIERS
+
+
+def get_fee_range(procedure: str) -> tuple[int, int] | None:
+    key = procedure.strip().lower()
+    for name, rng in FEE_RANGES.items():
+        if name in key or key in name:
+            return rng
+    return None
+
+
+# ─── conversation recorder ─────────────────────────────────────────────────
+
+
+def create_conversation(conversation_id: str, channel: str = "voice") -> None:
+    with _conn() as c:
+        c.execute(
+            "INSERT OR IGNORE INTO conversations (id, channel, started_at) VALUES (?, ?, ?)",
+            (conversation_id, channel, datetime.now().isoformat()),
+        )
+
+
+def add_turn(conversation_id: str, speaker: str, text: str) -> None:
+    with _conn() as c:
+        seq = c.execute(
+            "SELECT COALESCE(MAX(seq), 0) + 1 FROM turns WHERE conversation_id = ?", (conversation_id,)
+        ).fetchone()[0]
+        c.execute(
+            "INSERT INTO turns (conversation_id, seq, speaker, text, at) VALUES (?, ?, ?, ?, ?)",
+            (conversation_id, seq, speaker, text, datetime.now().isoformat()),
+        )
+
+
+def add_action(conversation_id: str, tool: str, args: dict, result_status: str, detail: str) -> None:
+    with _conn() as c:
+        c.execute(
+            "INSERT INTO actions (conversation_id, tool, args, result_status, detail, at) VALUES (?, ?, ?, ?, ?, ?)",
+            (conversation_id, tool, json.dumps(args), result_status, detail, datetime.now().isoformat()),
+        )
+
+
+def add_triage_event(conversation_id: str, utterance: str, level: str, matched_rule: str, decided_by: str) -> None:
+    with _conn() as c:
+        c.execute(
+            "INSERT INTO triage_events (conversation_id, utterance, level, matched_rule, decided_by, at) "
+            "VALUES (?, ?, ?, ?, ?, ?)",
+            (conversation_id, utterance, level, matched_rule, decided_by, datetime.now().isoformat()),
+        )
+
+
+def flag_needs_human(conversation_id: str) -> None:
+    with _conn() as c:
+        c.execute("UPDATE conversations SET needs_human = 1 WHERE id = ?", (conversation_id,))
+
+
+def end_conversation(conversation_id: str, outcome: str, summary: str) -> None:
+    with _conn() as c:
+        c.execute(
+            "UPDATE conversations SET ended_at = ?, outcome = ?, summary = ? WHERE id = ?",
+            (datetime.now().isoformat(), outcome, summary, conversation_id),
+        )
+
+
+def conversation_outcome(conversation_id: str) -> str | None:
+    with _conn() as c:
+        row = c.execute("SELECT outcome FROM conversations WHERE id = ?", (conversation_id,)).fetchone()
+    return row["outcome"] if row else None

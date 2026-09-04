@@ -1,4 +1,6 @@
 import os
+import uuid
+from typing import Optional
 
 from dotenv import load_dotenv
 from fastapi import FastAPI
@@ -22,7 +24,10 @@ app.add_middleware(
 
 
 @app.get("/token")
-def get_token(identity: str = "user", room: str = "voice-agent-room"):
+def get_token(identity: str = "user", room: Optional[str] = None):
+    # A fresh room per call, not a shared one — a stuck/duplicate-registered
+    # agent worker can leave a shared room's dispatch state stale.
+    room = room or f"call-{uuid.uuid4().hex[:12]}"
     token = (
         api.AccessToken(LIVEKIT_API_KEY, LIVEKIT_API_SECRET)
         .with_identity(identity)

@@ -1,26 +1,22 @@
 import logging
 
 from dotenv import load_dotenv
-from livekit.agents import Agent, AgentSession, JobContext, WorkerOptions, cli, inference
+from livekit.agents import AgentSession, ChatMessage, JobContext, WorkerOptions, cli, inference
 from livekit.plugins import anthropic, silero
+
+import store
+from dental_agent import FrontDeskAgent, SharedState
 
 load_dotenv()
 logger = logging.getLogger("voice-agent")
 
-
-class Assistant(Agent):
-    def __init__(self) -> None:
-        super().__init__(
-            instructions=(
-                "You are a friendly, helpful voice assistant. Keep responses short and "
-                "conversational since they will be spoken aloud. Avoid lists, markdown, "
-                "or anything that only makes sense in written form."
-            )
-        )
+store.init_db()
 
 
 async def entrypoint(ctx: JobContext):
     await ctx.connect()
+    conversation_id = ctx.job.id
+    store.create_conversation(conversation_id, channel="voice")
 
     session = AgentSession(
         vad=silero.VAD.load(),
@@ -31,8 +27,22 @@ async def entrypoint(ctx: JobContext):
         tts=inference.TTS(model="inworld/inworld-tts-2", voice="Ashley", language="en"),
     )
 
-    await session.start(agent=Assistant(), room=ctx.room)
-    await session.generate_reply(instructions="Greet the user briefly and ask how you can help.")
+    @session.on("conversation_item_added")
+    def _on_item(event):
+        if not isinstance(event.item, ChatMessage) or event.item.role not in ("user", "assistant"):
+            return
+        speaker = "caller" if event.item.role == "user" else "agent"
+        store.add_turn(conversation_id, speaker, event.item.text_content or "")
+
+    shared = SharedState(conversation_id)
+    await session.start(agent=FrontDeskAgent(shared), room=ctx.room)
+    await session.generate_reply(instructions="Greet the caller briefly and ask how you can help.")
+
+    async def _on_shutdown():
+        if store.conversation_outcome(conversation_id) is None:
+            store.end_conversation(conversation_id, "abandoned", "Caller disconnected before the call ended.")
+
+    ctx.add_shutdown_callback(_on_shutdown)
 
 
 if __name__ == "__main__":
