@@ -1,0 +1,2 @@
+livekit-agents[deepgram,cartesia,silero,anthropic,turn-detector]~=1.0
+python-dotenv
