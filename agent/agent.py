@@ -48,4 +48,7 @@ async def entrypoint(ctx: JobContext):
 
 
 if __name__ == "__main__":
-    cli.run_app(WorkerOptions(entrypoint_fnc=entrypoint))
+    # num_idle_processes defaults to the CPU count in production ("start") mode — each pre-warmed
+    # process loads its own copy of the VAD/turn-detection models, which is fine on a dev machine
+    # but can OOM-crash-loop on a small deployment (e.g. Render's free 512MB tier). Pin to 1.
+    cli.run_app(WorkerOptions(entrypoint_fnc=entrypoint, num_idle_processes=1))
