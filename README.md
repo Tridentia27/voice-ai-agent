@@ -22,9 +22,10 @@ vendors and a local mock PMS instead of a real Open Dental integration.
 ## Structure
 
 ```
-agent/    LiveKit Agents worker: multi-agent handoff, tools, triage, mock PMS (deploys to LiveKit Cloud)
-server/   FastAPI: LiveKit tokens + console data API + static test client (deploys to Render)
+agent/    LiveKit Agents worker: multi-agent handoff, tools, triage, mock PMS
+server/   FastAPI: LiveKit tokens + console data API + static test client
 console/  React operator console: Inbox, Agents (booking rules + prompt editor), Test Call
+start.sh  Runs agent + server together in one process group (used locally in prod-mode and on Render)
 ```
 
 ## The agent architecture
@@ -106,32 +107,32 @@ code. This caused most of the "it's not working" debugging in this project's ear
 
 ## Deploying so you can share a URL
 
-### Agent worker → LiveKit Cloud
+The agent and server share one local SQLite file (mock PMS + call history + console data). If they
+deployed to separate infrastructure — the agent to LiveKit Cloud's dedicated agent hosting, the
+server to Render — they'd have no shared disk and the console would show an empty Inbox forever.
+So instead, **both run as one Render service**, sharing one container's filesystem via `start.sh`.
+Tradeoff: on Render's free tier the SQLite data is ephemeral — wiped on redeploy or after a cold
+restart. Fine for a demo; if that matters later, swap in a real hosted Postgres.
+
+Render's native Python runtime has no Node/npm to build the console there, so the console is built
+**locally** and its output (`console/dist`) is committed to the repo as a plain static asset —
+rebuild and re-commit it whenever `console/src` changes:
 
 ```bash
-brew install livekit-cli   # installs the `lk` command
-cd agent
-lk cloud auth
-lk agent create             # registers the agent, generates livekit.toml + a Dockerfile
-lk agent update-secrets --secrets-file=.env   # uploads ANTHROPIC_API_KEY
-lk agent status
-lk agent logs
+cd console && npm run build   # writes console/dist — commit it along with your source changes
 ```
 
-To ship a later code change: `lk agent deploy` from `agent/`. `livekit.toml` should be committed;
-`.env` stays out of it (already gitignored).
-
-### Server → Render
+Then, one-time setup:
 
 1. Push to GitHub, then in the [Render dashboard](https://dashboard.render.com), **New > Blueprint**
-   pointed at this repo — it reads `render.yaml` at the repo root.
-2. Set `LIVEKIT_URL`, `LIVEKIT_API_KEY`, `LIVEKIT_API_SECRET` when prompted.
+   pointed at this repo — it reads `render.yaml` at the repo root (one service, `runtime: python`,
+   `buildCommand` installs both `agent/requirements.txt` and `server/requirements.txt`,
+   `startCommand: bash start.sh`).
+2. Set `LIVEKIT_URL`, `LIVEKIT_API_KEY`, `LIVEKIT_API_SECRET`, and `ANTHROPIC_API_KEY` when prompted.
+3. Render gives you one URL that serves the console, the API, and hosts the agent worker.
 
-### Console
-
-Not deployed yet — it's a local dev tool for now. If it needs to be shared, the natural next step
-is `npm run build` in `console/` and serving `console/dist` as static files from the same Render
-service (or a separate static site), pointed at the deployed server's `/api`.
+`start.sh` runs `python agent.py start` (the production, non-hot-reload worker mode) and
+`uvicorn main:app` in the same container, so they share `agent/squawkvoice.db`.
 
 ## Notes / known limitations
 

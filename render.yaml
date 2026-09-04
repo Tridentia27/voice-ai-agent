@@ -1,15 +1,18 @@
 services:
   - type: web
-    name: voice-agent-server
+    name: squawkvoice-dental
     runtime: python
-    rootDir: server
     plan: free
-    buildCommand: pip install -r requirements.txt
-    startCommand: uvicorn main:app --host 0.0.0.0 --port $PORT
+    buildCommand: pip install -r agent/requirements.txt -r server/requirements.txt
+    startCommand: bash start.sh
     envVars:
+      - key: PYTHON_VERSION
+        value: 3.12.7
       - key: LIVEKIT_URL
         sync: false
       - key: LIVEKIT_API_KEY
         sync: false
       - key: LIVEKIT_API_SECRET
+        sync: false
+      - key: ANTHROPIC_API_KEY
         sync: false

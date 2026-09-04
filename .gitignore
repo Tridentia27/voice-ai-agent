@@ -7,4 +7,5 @@ venv/
 *.db-shm
 *.db-wal
 node_modules/
-dist/
+# console/dist IS committed (see README) — Render's Python runtime has no Node/npm to build it
+# there, so it's built locally and checked in as a plain static asset.

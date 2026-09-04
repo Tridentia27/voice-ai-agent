@@ -96,5 +96,15 @@ def api_get_metrics():
     return store.get_metrics()
 
 
-# Serves the web client at "/". Mounted last so it doesn't shadow /token or /api/*.
-app.mount("/", StaticFiles(directory="static", html=True), name="static")
+# Bare-bones test client (no console needed), kept for quick debugging.
+app.mount("/legacy", StaticFiles(directory="static", html=True), name="legacy")
+
+# The real console (built via `npm run build` in console/) is served at "/". Mounted last so
+# neither static mount shadows /token or /api/*. Falls back to the legacy client if the console
+# hasn't been built yet (e.g. a fresh local checkout before running `npm install && npm run build`).
+_console_dist = Path(__file__).resolve().parent.parent / "console" / "dist"
+app.mount(
+    "/",
+    StaticFiles(directory=str(_console_dist if _console_dist.is_dir() else Path("static")), html=True),
+    name="console",
+)
