@@ -143,9 +143,16 @@ CREATE TABLE IF NOT EXISTS triage_events (
 
 @contextmanager
 def _conn():
-    conn = sqlite3.connect(DB_PATH)
+    # timeout: how long to wait on a lock before raising, instead of the 5s default.
+    conn = sqlite3.connect(DB_PATH, timeout=10)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys = ON")
+    # WAL lets readers (the console, polling every 1.5-3s) proceed concurrently with a writer
+    # (the agent, recording turns/actions live) instead of blocking on the default rollback
+    # journal's single-writer-excludes-readers behavior — this was causing multi-second stalls
+    # on the agent's replies whenever a poll and a write landed at the same moment.
+    conn.execute("PRAGMA journal_mode = WAL")
+    conn.execute("PRAGMA busy_timeout = 10000")
     try:
         yield conn
         conn.commit()
