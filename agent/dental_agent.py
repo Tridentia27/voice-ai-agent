@@ -17,6 +17,7 @@ from typing import Literal, Optional
 from livekit.agents import Agent, RunContext, function_tool
 from livekit.agents.llm import ToolError
 
+import gcal
 import store
 import triage
 
@@ -307,11 +308,33 @@ class SchedulerAgent(Agent):
             f"Appointment #{result['appointment_id']}: {result['appt_type_name']} with "
             f"{result['provider_name']} at {result['start_at']}",
         )
+        self._add_to_provider_calendar(result)
         return (
             f"Booked. Appointment #{result['appointment_id']} with {result['provider_name']} at "
             f"{_fmt_dt(datetime.fromisoformat(result['start_at']))}. A confirmation text will be sent "
             "if a mobile number is on file."
         )
+
+    def _add_to_provider_calendar(self, booking: dict) -> None:
+        """Best-effort: if the assigned provider has connected a Google Calendar, add the
+        appointment to it. Never lets a calendar failure break the booking itself."""
+        provider = store.get_provider(booking["provider_id"])
+        if not provider or not provider["google_refresh_token"]:
+            return
+        patient = store.get_patient(self.shared.matched_patient_id)
+        patient_name = f"{patient['first_name']} {patient['last_name']}" if patient else "Patient"
+        try:
+            gcal.create_event(
+                refresh_token=provider["google_refresh_token"],
+                summary=f"{booking['appt_type_name']} — {patient_name}",
+                description=f"Booked via SquawkVoice Dental. Appointment #{booking['appointment_id']}.",
+                location="Meridian Dental Brookline",
+                start_iso=booking["start_at"],
+                end_iso=booking["end_at"],
+            )
+            _record(self.shared, "book_appointment", {}, "ok", f"Added to {provider['name']}'s calendar")
+        except Exception as e:  # noqa: BLE001 - calendar failures are non-fatal to the booking
+            _record(self.shared, "book_appointment", {}, "error", f"Calendar add failed: {e}")
 
     @function_tool()
     async def reschedule_appointment(self, context: RunContext, appointment_id: int, new_slot_id: str) -> str:

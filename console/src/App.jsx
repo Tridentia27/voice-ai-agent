@@ -1,15 +1,17 @@
 import { useState } from "react";
-import { Bot, Inbox as InboxIcon, LayoutGrid, Phone } from "lucide-react";
+import { Bot, Inbox as InboxIcon, LayoutGrid, Phone, Stethoscope } from "lucide-react";
 import { C } from "./theme";
 import ConsoleScreen from "./screens/Console";
 import Inbox from "./screens/Inbox";
 import Agents from "./screens/Agents";
+import Providers from "./screens/Providers";
 import TestCall from "./screens/TestCall";
 
 const NAV = [
   ["console", "Console", LayoutGrid],
   ["inbox", "Inbox", InboxIcon],
   ["agents", "Agents", Bot],
+  ["providers", "Providers", Stethoscope],
   ["testcall", "Test Call", Phone],
 ];
 
@@ -17,11 +19,19 @@ const HEADS = {
   console: ["Console", "Meridian Dental Brookline · single location, mock PMS"],
   inbox: ["Inbox", "Every call the agent handled — transcript, actions, and which agent was active"],
   agents: ["Agent configuration", "Booking rules and prompts — edits take effect on the next call"],
+  providers: ["Providers", "Connect each dentist's Google Calendar so bookings land there directly"],
   testcall: ["Test call", "Talk to the agent and watch the handoff happen live"],
 };
 
+// The Google Calendar OAuth callback redirects back to "/" with a query param — land on the
+// Providers tab in that case so the result is immediately visible.
+const initialTab = new URLSearchParams(window.location.search).has("calendar_connected") ||
+  new URLSearchParams(window.location.search).has("calendar_error")
+  ? "providers"
+  : "testcall";
+
 export default function App() {
-  const [tab, setTab] = useState("testcall");
+  const [tab, setTab] = useState(initialTab);
 
   return (
     <div
@@ -98,6 +108,9 @@ export default function App() {
           </div>
           <div hidden={tab !== "agents"}>
             <Agents />
+          </div>
+          <div hidden={tab !== "providers"}>
+            <Providers />
           </div>
           <div hidden={tab !== "testcall"}>
             <TestCall />

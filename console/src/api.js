@@ -34,4 +34,9 @@ export const api = {
       body: JSON.stringify({ instructions }),
     }),
   getMetrics: () => req("/api/metrics"),
+  listProviders: () => req("/api/providers"),
+  setProviderEmail: (id, email) =>
+    req(`/api/providers/${id}/email`, { method: "PUT", body: JSON.stringify({ email }) }),
+  connectProviderCalendarUrl: (id) => `/api/providers/${id}/google/connect`,
+  disconnectProviderCalendar: (id) => req(`/api/providers/${id}/calendar`, { method: "DELETE" }),
 };

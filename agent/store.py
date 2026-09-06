@@ -69,7 +69,10 @@ CREATE TABLE IF NOT EXISTS patients (
 CREATE TABLE IF NOT EXISTS providers (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     name TEXT NOT NULL,
-    credential TEXT NOT NULL
+    credential TEXT NOT NULL,
+    email TEXT,
+    google_refresh_token TEXT,
+    calendar_connected_at TEXT
 );
 
 CREATE TABLE IF NOT EXISTS appointment_types (
@@ -241,6 +244,12 @@ def find_patients(first_name: str, last_name: str, date_of_birth: str) -> list[P
     return [PatientMatch(r["id"], r["first_name"], r["last_name"], r["insurance_carrier"]) for r in rows][:3]
 
 
+def get_patient(patient_id: int) -> dict | None:
+    with _conn() as c:
+        row = c.execute("SELECT * FROM patients WHERE id = ?", (patient_id,)).fetchone()
+    return dict(row) if row else None
+
+
 def create_patient(
     first_name: str,
     last_name: str,
@@ -350,7 +359,9 @@ def book_appointment(patient_id: int, slot_id: str, appt_type_code: str, note: s
         provider = c.execute("SELECT name FROM providers WHERE id = ?", (provider_id,)).fetchone()
         return {
             "appointment_id": cur.lastrowid,
+            "provider_id": provider_id,
             "start_at": start_at.isoformat(),
+            "end_at": end_at.isoformat(),
             "provider_name": provider["name"],
             "appt_type_name": appt_type["name"],
         }
@@ -583,3 +594,42 @@ def get_metrics() -> dict:
         ).fetchone()[0]
         escalated = c.execute("SELECT COUNT(*) FROM conversations WHERE needs_human = 1").fetchone()[0]
     return {"total_calls": total, "answered": answered, "booked": booked, "escalated": escalated}
+
+
+# ─── providers (calendar connection) ───────────────────────────────────────
+
+
+def list_providers() -> list[dict]:
+    with _conn() as c:
+        rows = c.execute("SELECT * FROM providers ORDER BY id").fetchall()
+    return [
+        {**dict(r), "calendar_connected": bool(r["google_refresh_token"])}
+        for r in rows
+    ]
+
+
+def get_provider(provider_id: int) -> dict | None:
+    with _conn() as c:
+        row = c.execute("SELECT * FROM providers WHERE id = ?", (provider_id,)).fetchone()
+    return dict(row) if row else None
+
+
+def set_provider_email(provider_id: int, email: str) -> None:
+    with _conn() as c:
+        c.execute("UPDATE providers SET email = ? WHERE id = ?", (email, provider_id))
+
+
+def save_provider_google_token(provider_id: int, refresh_token: str) -> None:
+    with _conn() as c:
+        c.execute(
+            "UPDATE providers SET google_refresh_token = ?, calendar_connected_at = ? WHERE id = ?",
+            (refresh_token, datetime.now().isoformat(), provider_id),
+        )
+
+
+def disconnect_provider_calendar(provider_id: int) -> None:
+    with _conn() as c:
+        c.execute(
+            "UPDATE providers SET google_refresh_token = NULL, calendar_connected_at = NULL WHERE id = ?",
+            (provider_id,),
+        )

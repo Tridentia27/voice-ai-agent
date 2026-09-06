@@ -5,18 +5,20 @@ from pathlib import Path
 from typing import Optional
 
 from dotenv import load_dotenv
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from livekit import api
 from pydantic import BaseModel
 
 load_dotenv()
 
-# store.py is pure stdlib (sqlite3 + json + dataclasses) so it imports fine across the agent's
-# Python 3.12 venv and this server's Python 3.9 venv — one schema, one set of queries, no
-# duplicated database code between the two processes.
+# store.py and gcal.py are pure stdlib (sqlite3/json/dataclasses/urllib) so they import fine
+# across the agent's Python 3.12 venv and this server's Python 3.9 venv — one schema, one set of
+# queries, no duplicated database code between the two processes.
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "agent"))
+import gcal  # noqa: E402
 import store  # noqa: E402
 
 store.init_db()
@@ -94,6 +96,47 @@ def api_publish_agent_config(role: str, body: AgentConfigUpdate):
 @app.get("/api/metrics")
 def api_get_metrics():
     return store.get_metrics()
+
+
+@app.get("/api/providers")
+def api_list_providers():
+    return store.list_providers()
+
+
+class ProviderEmailUpdate(BaseModel):
+    email: str
+
+
+@app.put("/api/providers/{provider_id}/email")
+def api_set_provider_email(provider_id: int, body: ProviderEmailUpdate):
+    store.set_provider_email(provider_id, body.email)
+    return {"ok": True}
+
+
+@app.get("/api/providers/{provider_id}/google/connect")
+def api_provider_connect_calendar(provider_id: int, request: Request):
+    redirect_uri = str(request.base_url) + "oauth/google/callback"
+    return RedirectResponse(gcal.get_authorization_url(provider_id, redirect_uri))
+
+
+@app.get("/oauth/google/callback")
+def oauth_google_callback(code: str, state: str, request: Request):
+    provider_id = int(state)
+    redirect_uri = str(request.base_url) + "oauth/google/callback"
+    tokens = gcal.exchange_code_for_tokens(code, redirect_uri)
+    refresh_token = tokens.get("refresh_token")
+    if not refresh_token:
+        # Google only returns a refresh_token on first consent (or with prompt=consent, which
+        # get_authorization_url always sets) — if it's still missing, surface that clearly.
+        return RedirectResponse(f"{str(request.base_url)}?calendar_error=no_refresh_token")
+    store.save_provider_google_token(provider_id, refresh_token)
+    return RedirectResponse(f"{str(request.base_url)}?calendar_connected={provider_id}")
+
+
+@app.delete("/api/providers/{provider_id}/calendar")
+def api_disconnect_provider_calendar(provider_id: int):
+    store.disconnect_provider_calendar(provider_id)
+    return {"ok": True}
 
 
 # Bare-bones test client (no console needed), kept for quick debugging.
