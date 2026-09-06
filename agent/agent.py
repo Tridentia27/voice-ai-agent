@@ -48,7 +48,10 @@ async def entrypoint(ctx: JobContext):
 
 
 if __name__ == "__main__":
-    # num_idle_processes defaults to the CPU count in production ("start") mode — each pre-warmed
-    # process loads its own copy of the VAD/turn-detection models, which is fine on a dev machine
-    # but can OOM-crash-loop on a small deployment (e.g. Render's free 512MB tier). Pin to 1.
-    cli.run_app(WorkerOptions(entrypoint_fnc=entrypoint, num_idle_processes=1))
+    # num_idle_processes=1 (down from the CPU-count default) still wasn't enough to stop OOM
+    # crash-looping on Render's free 512MB tier — the main dispatcher process plus one pre-warmed
+    # job process (each ~175-180MB RSS locally) leaves too little room once the web server and an
+    # actual call's STT/LLM/TTS buffers are added. 0 means no process is kept warm at all; a
+    # process spins up on-demand when a call actually arrives. Costs a bit of extra latency on the
+    # first call after idle, worth it to fit in memory for a low-volume demo.
+    cli.run_app(WorkerOptions(entrypoint_fnc=entrypoint, num_idle_processes=0))
