@@ -26,8 +26,18 @@ async def entrypoint(ctx: JobContext):
         # STT/TTS run through LiveKit Inference: billed via LiveKit Cloud, no separate
         # provider account/API key needed.
         stt=inference.STT(model="deepgram/nova-3", language="en"),
-        llm=anthropic.LLM(model="claude-sonnet-5"),
+        # Haiku over Sonnet here: faster time-to-first-token is worth the capability tradeoff for
+        # the live conversational path. turn_detection isn't set explicitly — AgentSession
+        # auto-selects the installed turn-detector plugin (predicts end-of-turn from meaning +
+        # acoustics, not just silence duration) over plain VAD when it's available.
+        llm=anthropic.LLM(model="claude-haiku-4-5-20251001"),
         tts=inference.TTS(model="inworld/inworld-tts-2", voice="Ashley", language="en"),
+        # Barge-in (interruption) is on by default; made explicit here rather than left implicit.
+        # Tuned down from the 0.5s defaults for snappier turn-taking — safe to do now that the
+        # turn-detector (not a fixed silence delay) is doing the semantic heavy lifting.
+        allow_interruptions=True,
+        min_interruption_duration=0.4,
+        min_endpointing_delay=0.4,
     )
 
     @session.on("conversation_item_added")

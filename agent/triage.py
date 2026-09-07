@@ -17,7 +17,10 @@ from anthropic import AsyncAnthropic
 
 import store
 
-TRIAGE_MODEL = "claude-sonnet-5"
+# Haiku, not Sonnet: this is a simple URGENT/ROUTINE classification, not complex reasoning, and it
+# runs as a second, fully sequential Claude call inside a single conversational turn (whenever the
+# deterministic EMERGENT rules don't fire) — using a fast model here matters for perceived latency.
+TRIAGE_MODEL = "claude-haiku-4-5-20251001"
 
 _client: AsyncAnthropic | None = None
 

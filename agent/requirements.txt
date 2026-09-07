@@ -1,7 +1,8 @@
-# No turn-detector extra: it pulls in transformers/tokenizers for a per-session ML turn-detection
-# model, which is the main driver of the OOM crash-loop on Render's 512MB free tier. Falls back to
-# simpler VAD-based turn detection — slightly less natural turn-taking, but fits in memory.
-livekit-agents[silero,anthropic]~=1.0
+# turn-detector was dropped earlier to fit Render's 512MB free tier (it pulls in
+# transformers/tokenizers for a per-session ML turn-detection model). Now that Render is on the
+# Standard plan (2GB), it's back: it predicts end-of-turn from meaning + acoustics rather than a
+# fixed silence delay, which is both lower-latency and more accurate than VAD-only.
+livekit-agents[silero,anthropic,turn-detector]~=1.0
 # Anthropic SDK 1.x changed its internal HTTP client and breaks livekit-plugins-anthropic
 # (see https://github.com/livekit/agents/issues — TypeError: Invalid `http_client` argument).
 # Pin to the last compatible 0.x release until the plugin adds 1.x support.
