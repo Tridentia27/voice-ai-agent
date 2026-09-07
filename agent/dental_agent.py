@@ -65,6 +65,18 @@ def _do_get_fee_range(shared: SharedState, procedure: str) -> str:
     return f"Typically between ${rng[0]} and ${rng[1]}. Always offer a treatment coordinator callback for an exact figure."
 
 
+def _do_list_providers(shared: SharedState, specialization: str) -> str:
+    providers = store.list_providers()
+    if specialization:
+        key = specialization.strip().lower()
+        providers = [p for p in providers if p["specialization"] and key in p["specialization"].lower()]
+    _record(shared, "list_providers", {"specialization": specialization}, "ok", f"{len(providers)} matched")
+    if not providers:
+        return "No providers matched. Offer a callback so the front desk can advise."
+    lines = [f"- {p['name']} ({p['credential']}): {p['specialization'] or 'general'}" for p in providers]
+    return "Providers:\n" + "\n".join(lines)
+
+
 def _do_request_callback(shared: SharedState, reason: str, best_number: str, preferred_time: Optional[str]) -> str:
     store.flag_needs_human(shared.conversation_id)
     _record(
@@ -117,6 +129,18 @@ class FrontDeskAgent(Agent):
             procedure: The procedure name, e.g. "crown", "cleaning", "extraction".
         """
         return _do_get_fee_range(self.shared, procedure)
+
+    @function_tool()
+    async def list_providers(self, context: RunContext, specialization: str = "") -> str:
+        """List the practice's dentists/hygienists and their specialization. Use this if the caller
+        asks about a specific kind of specialist (e.g. orthodontics, pediatric dentistry) so you can
+        tell them who handles that, before or instead of booking.
+
+        Args:
+            specialization: A specialization keyword to filter by (e.g. "orthodontics"). Leave blank
+                to list everyone.
+        """
+        return _do_list_providers(self.shared, specialization)
 
     @function_tool()
     async def classify_urgency(self, context: RunContext, symptoms_description: str):
@@ -247,6 +271,17 @@ class SchedulerAgent(Agent):
         return f"New patient record created (#{patient_id})."
 
     @function_tool()
+    async def list_providers(self, context: RunContext, specialization: str = "") -> str:
+        """List the practice's dentists/hygienists and their specialization, so you can route the
+        caller to whichever one fits their need before checking availability.
+
+        Args:
+            specialization: A specialization keyword to filter by (e.g. "orthodontics"). Leave blank
+                to list everyone.
+        """
+        return _do_list_providers(self.shared, specialization)
+
+    @function_tool()
     async def get_availability(
         self,
         context: RunContext,
@@ -254,10 +289,12 @@ class SchedulerAgent(Agent):
         earliest_date: str,
         latest_date: str,
         time_of_day: str = "any",
+        provider_name: str = "",
     ) -> str:
         """Find open appointment slots for a bookable appointment type. Returns up to 4 slots — offer
         the caller two at a time. D0150 = new-patient comprehensive exam, D0140 = limited/urgent
-        exam, D1110 = adult cleaning, D1120 = child cleaning.
+        exam, D1110 = adult cleaning, D1120 = child cleaning. If the caller needs a specific
+        specialist, call list_providers first and pass their name here.
 
         Args:
             appointment_type: The appointment type code to search for.
@@ -265,10 +302,16 @@ class SchedulerAgent(Agent):
             latest_date: Latest date to search, formatted YYYY-MM-DD.
             time_of_day: One of "morning", "afternoon" or "any". Use "any" if the caller has no
                 preference.
+            provider_name: A specific provider's name to check, from list_providers. Leave blank to
+                check any provider qualified for this appointment type.
         """
         normalized_tod = time_of_day if time_of_day in ("morning", "afternoon") else "any"
         slots = store.compute_slots(
-            appointment_type, date.fromisoformat(earliest_date), date.fromisoformat(latest_date), normalized_tod
+            appointment_type,
+            date.fromisoformat(earliest_date),
+            date.fromisoformat(latest_date),
+            normalized_tod,
+            provider_name=provider_name,
         )
         _record(self.shared, "get_availability", {"appointment_type": appointment_type}, "ok", f"{len(slots)} slots found")
         if not slots:

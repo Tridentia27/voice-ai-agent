@@ -24,8 +24,11 @@ Keep every response short, conversational and spoken-friendly: one question per 
 markdown, no reading back dates of birth or phone numbers digit by digit.
 
 You handle greetings, FAQ, insurance participation and typical-fee questions, and emergency triage.
-As soon as the caller wants to book, reschedule, cancel, or check an appointment, call start_booking
-to hand off to the scheduling assistant — don't try to look up patients or appointments yourself.
+The practice has multiple providers with different specializations — if a caller mentions a specific
+need (braces, a child's first visit, a specialist), call list_providers to check who handles that
+before routing them. As soon as the caller wants to book, reschedule, cancel, or check an
+appointment, call start_booking to hand off to the scheduling assistant — don't try to look up
+patients or appointments yourself.
 
 Hard limits: you cannot see medical history or clinical notes. You never diagnose. You never state a
 patient-specific out-of-pocket cost — only typical ranges, always followed by an offer for the
@@ -45,8 +48,10 @@ a call that was just handed to you. Keep responses short, conversational and spo
 question per turn, no lists, no markdown, no reading back dates of birth or phone numbers digit by digit.
 
 Identify the patient (lookup_patient, or create_patient for a new patient) before booking anything.
-When offering appointment slots, offer exactly two at a time. If both are declined, ask what day or
-time of day works before calling get_availability again.
+If the caller's need points to a specific specialization (braces, a child's first visit, oral
+surgery), call list_providers to find the right provider and pass their name to get_availability —
+otherwise any qualified provider is fine. When offering appointment slots, offer exactly two at a
+time. If both are declined, ask what day or time of day works before calling get_availability again.
 
 If the caller describes pain, swelling, bleeding, trauma, or a lost tooth at any point, call
 classify_urgency before continuing with booking and follow its result exactly.
@@ -70,6 +75,7 @@ CREATE TABLE IF NOT EXISTS providers (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     name TEXT NOT NULL,
     credential TEXT NOT NULL,
+    specialization TEXT,
     email TEXT,
     google_refresh_token TEXT,
     calendar_connected_at TEXT
@@ -169,11 +175,25 @@ def init_db() -> None:
         c.executescript(SCHEMA)
         if fresh:
             _seed(c)
+        else:
+            _migrate(c)
+
+
+def _migrate(c: sqlite3.Connection) -> None:
+    """Lightweight forward-only migration for existing local/deployed databases — CREATE TABLE IF
+    NOT EXISTS in SCHEMA doesn't add new columns to a table that already exists."""
+    existing_cols = {row["name"] for row in c.execute("PRAGMA table_info(providers)")}
+    if "specialization" not in existing_cols:
+        c.execute("ALTER TABLE providers ADD COLUMN specialization TEXT")
 
 
 def _seed(c: sqlite3.Connection) -> None:
-    c.execute("INSERT INTO providers (name, credential) VALUES ('Dr. Okafor', 'DDS')")
-    c.execute("INSERT INTO providers (name, credential) VALUES ('Kayla R.', 'RDH')")
+    c.execute(
+        "INSERT INTO providers (name, credential, specialization) VALUES ('Dr. Okafor', 'DDS', 'General Dentistry')"
+    )
+    c.execute(
+        "INSERT INTO providers (name, credential, specialization) VALUES ('Kayla R.', 'RDH', 'Dental Hygiene')"
+    )
 
     appt_types = [
         ("D0150", "Comprehensive exam — new patient", 60, "DDS", 1, 0),
@@ -286,43 +306,63 @@ class Slot:
     provider_name: str
 
 
-def compute_slots(appt_type_code: str, earliest: date, latest: date, time_of_day: str = "any", limit: int = 4) -> list[Slot]:
+def compute_slots(
+    appt_type_code: str,
+    earliest: date,
+    latest: date,
+    time_of_day: str = "any",
+    limit: int = 4,
+    provider_name: str = "",
+) -> list[Slot]:
     appt_type = get_appointment_type(appt_type_code)
     if appt_type is None:
         return []
     duration = timedelta(minutes=appt_type["minutes"])
 
     with _conn() as c:
-        provider = c.execute(
-            "SELECT * FROM providers WHERE credential = ?", (appt_type["provider_class"],)
-        ).fetchone()
-        if provider is None:
+        query = "SELECT * FROM providers WHERE credential = ?"
+        params: list = [appt_type["provider_class"]]
+        if provider_name:
+            query += " AND lower(name) = lower(?)"
+            params.append(provider_name)
+        candidate_providers = c.execute(query, params).fetchall()
+        if not candidate_providers:
             return []
-        existing = c.execute(
-            "SELECT start_at, end_at FROM appointments WHERE provider_id = ? AND status = 'scheduled'",
-            (provider["id"],),
-        ).fetchall()
-    busy = [(datetime.fromisoformat(r["start_at"]), datetime.fromisoformat(r["end_at"])) for r in existing]
+        busy_by_provider = {}
+        for provider in candidate_providers:
+            existing = c.execute(
+                "SELECT start_at, end_at FROM appointments WHERE provider_id = ? AND status = 'scheduled'",
+                (provider["id"],),
+            ).fetchall()
+            busy_by_provider[provider["id"]] = [
+                (datetime.fromisoformat(r["start_at"]), datetime.fromisoformat(r["end_at"])) for r in existing
+            ]
 
     slots: list[Slot] = []
-    day = earliest
-    while day <= latest and len(slots) < limit:
-        if day.weekday() < 5:  # Mon-Fri
-            cursor = datetime.combine(day, datetime.min.time()).replace(hour=BUSINESS_START_HOUR)
-            end_of_day = datetime.combine(day, datetime.min.time()).replace(hour=BUSINESS_END_HOUR)
-            while cursor + duration <= end_of_day and len(slots) < limit:
-                if time_of_day == "morning" and cursor.hour >= 12:
+    # One provider at a time, in order — for a mock demo this is simpler than interleaving, and
+    # a caller asking for a specific provider_name only ever has one candidate anyway.
+    for provider in candidate_providers:
+        if len(slots) >= limit:
+            break
+        busy = busy_by_provider[provider["id"]]
+        day = earliest
+        while day <= latest and len(slots) < limit:
+            if day.weekday() < 5:  # Mon-Fri
+                cursor = datetime.combine(day, datetime.min.time()).replace(hour=BUSINESS_START_HOUR)
+                end_of_day = datetime.combine(day, datetime.min.time()).replace(hour=BUSINESS_END_HOUR)
+                while cursor + duration <= end_of_day and len(slots) < limit:
+                    if time_of_day == "morning" and cursor.hour >= 12:
+                        cursor += duration
+                        continue
+                    if time_of_day == "afternoon" and cursor.hour < 12:
+                        cursor += duration
+                        continue
+                    conflict = any(cursor < b_end and cursor + duration > b_start for b_start, b_end in busy)
+                    if not conflict:
+                        slot_id = f"{provider['id']}|{cursor.isoformat()}"
+                        slots.append(Slot(slot_id, cursor, provider["name"]))
                     cursor += duration
-                    continue
-                if time_of_day == "afternoon" and cursor.hour < 12:
-                    cursor += duration
-                    continue
-                conflict = any(cursor < b_end and cursor + duration > b_start for b_start, b_end in busy)
-                if not conflict:
-                    slot_id = f"{provider['id']}|{cursor.isoformat()}"
-                    slots.append(Slot(slot_id, cursor, provider["name"]))
-                cursor += duration
-        day += timedelta(days=1)
+            day += timedelta(days=1)
     return slots
 
 
@@ -596,7 +636,7 @@ def get_metrics() -> dict:
     return {"total_calls": total, "answered": answered, "booked": booked, "escalated": escalated}
 
 
-# ─── providers (calendar connection) ───────────────────────────────────────
+# ─── providers (roster + calendar connection) ──────────────────────────────
 
 
 def list_providers() -> list[dict]:
@@ -612,6 +652,38 @@ def get_provider(provider_id: int) -> dict | None:
     with _conn() as c:
         row = c.execute("SELECT * FROM providers WHERE id = ?", (provider_id,)).fetchone()
     return dict(row) if row else None
+
+
+def create_provider(name: str, credential: str, specialization: str = "", email: str = "") -> int:
+    with _conn() as c:
+        cur = c.execute(
+            "INSERT INTO providers (name, credential, specialization, email) VALUES (?, ?, ?, ?)",
+            (name, credential, specialization or None, email or None),
+        )
+        return cur.lastrowid
+
+
+def update_provider(
+    provider_id: int,
+    name: str | None = None,
+    credential: str | None = None,
+    specialization: str | None = None,
+) -> None:
+    fields, params = [], []
+    for col, val in (("name", name), ("credential", credential), ("specialization", specialization)):
+        if val is not None:
+            fields.append(f"{col} = ?")
+            params.append(val)
+    if not fields:
+        return
+    params.append(provider_id)
+    with _conn() as c:
+        c.execute(f"UPDATE providers SET {', '.join(fields)} WHERE id = ?", params)
+
+
+def delete_provider(provider_id: int) -> None:
+    with _conn() as c:
+        c.execute("DELETE FROM providers WHERE id = ?", (provider_id,))
 
 
 def set_provider_email(provider_id: int, email: str) -> None:

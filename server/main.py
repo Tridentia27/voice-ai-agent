@@ -103,6 +103,37 @@ def api_list_providers():
     return store.list_providers()
 
 
+class ProviderCreate(BaseModel):
+    name: str
+    credential: str  # "DDS" or "RDH" — must match an appointment_types.provider_class to be bookable
+    specialization: str = ""
+    email: str = ""
+
+
+@app.post("/api/providers")
+def api_create_provider(body: ProviderCreate):
+    provider_id = store.create_provider(body.name, body.credential, body.specialization, body.email)
+    return store.get_provider(provider_id)
+
+
+class ProviderUpdate(BaseModel):
+    name: Optional[str] = None
+    credential: Optional[str] = None
+    specialization: Optional[str] = None
+
+
+@app.put("/api/providers/{provider_id}")
+def api_update_provider(provider_id: int, body: ProviderUpdate):
+    store.update_provider(provider_id, body.name, body.credential, body.specialization)
+    return store.get_provider(provider_id)
+
+
+@app.delete("/api/providers/{provider_id}")
+def api_delete_provider(provider_id: int):
+    store.delete_provider(provider_id)
+    return {"ok": True}
+
+
 class ProviderEmailUpdate(BaseModel):
     email: str
 
