@@ -1,11 +1,194 @@
 import { useEffect, useState } from "react";
-import { Calendar, CalendarCheck, Info, Plus, Trash2 } from "lucide-react";
+import { Calendar, CalendarCheck, ChevronDown, ChevronUp, Info, Plus, Trash2 } from "lucide-react";
 import { api } from "../api";
 import { C } from "../theme";
 import { Btn, Callout, Card, CardHead, Pill } from "../components/primitives";
 
 const CREDENTIALS = ["DDS", "RDH"];
 const CREDENTIAL_LABEL = { DDS: "DDS — Dentist", RDH: "RDH — Hygienist" };
+
+const fmt = (iso) =>
+  iso
+    ? new Date(iso).toLocaleString(undefined, {
+        month: "short",
+        day: "numeric",
+        hour: "numeric",
+        minute: "2-digit",
+      })
+    : "—";
+
+// <input type="datetime-local"> wants "YYYY-MM-DDTHH:mm" in local time, no timezone suffix —
+// toISOString() would convert to UTC and shift the displayed time, so build it from local parts.
+const toLocalInputValue = (d) => {
+  const pad = (n) => String(n).padStart(2, "0");
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
+};
+
+function RecentBookings({ providerId }) {
+  const [appointments, setAppointments] = useState(null);
+
+  useEffect(() => {
+    api.listProviderAppointments(providerId).then(setAppointments);
+  }, [providerId]);
+
+  if (appointments === null) return <div className="text-xs" style={{ color: C.muted }}>Loading…</div>;
+  if (appointments.length === 0)
+    return (
+      <div className="text-xs italic" style={{ color: C.muted }}>
+        No appointments booked yet.
+      </div>
+    );
+
+  return (
+    <div className="space-y-1.5">
+      {appointments.map((a) => (
+        <div key={a.id} className="flex flex-wrap items-center gap-x-2 text-xs">
+          <span className="font-medium" style={{ color: C.ink }}>
+            {a.first_name} {a.last_name}
+          </span>
+          <span style={{ color: C.muted }}>· {a.appt_type_name}</span>
+          <span style={{ color: C.muted }}>· {fmt(a.start_at)}</span>
+          {a.status !== "scheduled" && <Pill tone={a.status === "cancelled" ? "bad" : "neutral"}>{a.status}</Pill>}
+          <span className="ml-auto" style={{ color: C.muted }}>
+            booked {fmt(a.created_at)}
+          </span>
+        </div>
+      ))}
+    </div>
+  );
+}
+
+function AvailabilityBlocks({ providerId }) {
+  const [blocks, setBlocks] = useState(null);
+  const [adding, setAdding] = useState(false);
+  const [kind, setKind] = useState("unavailable");
+  const [start, setStart] = useState("");
+  const [end, setEnd] = useState("");
+  const [reason, setReason] = useState("");
+
+  const load = () => api.listProviderBlocks(providerId).then(setBlocks);
+  useEffect(load, [providerId]);
+
+  const submit = async () => {
+    if (!start || !end) return;
+    await api.createProviderBlock(providerId, {
+      kind,
+      start_at: start,
+      end_at: end,
+      reason: reason.trim(),
+    });
+    setStart("");
+    setEnd("");
+    setReason("");
+    setAdding(false);
+    load();
+  };
+
+  const remove = async (blockId) => {
+    await api.deleteProviderBlock(providerId, blockId);
+    load();
+  };
+
+  if (blocks === null) return <div className="text-xs" style={{ color: C.muted }}>Loading…</div>;
+
+  return (
+    <div className="space-y-2">
+      {blocks.length === 0 && !adding && (
+        <div className="text-xs italic" style={{ color: C.muted }}>
+          Using the default Mon–Fri, 8am–5pm schedule. Add a block below to open up extra time (like
+          a Saturday) or close off time the calendar shouldn't offer (like a lunch break).
+        </div>
+      )}
+      {blocks.map((b) => (
+        <div key={b.id} className="flex flex-wrap items-center gap-2 text-xs">
+          <Pill tone={b.kind === "unavailable" ? "bad" : "good"}>
+            {b.kind === "unavailable" ? "Blocked" : "Open"}
+          </Pill>
+          <span style={{ color: C.ink }}>
+            {fmt(b.start_at)} – {fmt(b.end_at)}
+          </span>
+          {b.reason && <span style={{ color: C.muted }}>· {b.reason}</span>}
+          <button onClick={() => remove(b.id)} className="ml-auto p-1 rounded" style={{ color: C.rust }} title="Remove">
+            <Trash2 size={13} />
+          </button>
+        </div>
+      ))}
+      {adding ? (
+        <div className="flex flex-wrap items-center gap-2 pt-1">
+          <select
+            value={kind}
+            onChange={(e) => setKind(e.target.value)}
+            className="text-xs px-2 py-1.5 rounded-lg"
+            style={{ border: `1px solid ${C.line}` }}
+          >
+            <option value="unavailable">Block this time</option>
+            <option value="available">Open extra time</option>
+          </select>
+          <input
+            type="datetime-local"
+            value={start}
+            onChange={(e) => setStart(e.target.value)}
+            className="text-xs px-2 py-1.5 rounded-lg"
+            style={{ border: `1px solid ${C.line}` }}
+          />
+          <span style={{ color: C.muted }}>to</span>
+          <input
+            type="datetime-local"
+            value={end}
+            onChange={(e) => setEnd(e.target.value)}
+            className="text-xs px-2 py-1.5 rounded-lg"
+            style={{ border: `1px solid ${C.line}` }}
+          />
+          <input
+            placeholder="Reason (optional)"
+            value={reason}
+            onChange={(e) => setReason(e.target.value)}
+            className="text-xs px-2 py-1.5 rounded-lg flex-1 min-w-[120px]"
+            style={{ border: `1px solid ${C.line}` }}
+          />
+          <Btn small primary onClick={submit} disabled={!start || !end}>
+            Save
+          </Btn>
+          <Btn small onClick={() => setAdding(false)}>
+            Cancel
+          </Btn>
+        </div>
+      ) : (
+        <Btn
+          small
+          icon={Plus}
+          onClick={() => {
+            const now = new Date();
+            setStart(toLocalInputValue(now));
+            setEnd(toLocalInputValue(new Date(now.getTime() + 60 * 60 * 1000)));
+            setAdding(true);
+          }}
+        >
+          Add override
+        </Btn>
+      )}
+    </div>
+  );
+}
+
+function ProviderDetails({ providerId }) {
+  return (
+    <div className="grid gap-4 sm:grid-cols-2 mt-3 pt-3" style={{ borderTop: `1px dashed ${C.line}` }}>
+      <div>
+        <div className="text-xs font-semibold uppercase tracking-wide mb-2" style={{ color: C.muted }}>
+          Recent bookings
+        </div>
+        <RecentBookings providerId={providerId} />
+      </div>
+      <div>
+        <div className="text-xs font-semibold uppercase tracking-wide mb-2" style={{ color: C.muted }}>
+          Availability overrides
+        </div>
+        <AvailabilityBlocks providerId={providerId} />
+      </div>
+    </div>
+  );
+}
 
 function AddProviderForm({ onAdded }) {
   const [open, setOpen] = useState(false);
@@ -92,6 +275,7 @@ export default function Providers() {
   const [apptTypes, setApptTypes] = useState([]);
   const [drafts, setDrafts] = useState({});
   const [banner, setBanner] = useState(null);
+  const [expanded, setExpanded] = useState(() => new Set());
 
   const load = () => {
     api.listProviders().then((rows) => {
@@ -141,6 +325,15 @@ export default function Providers() {
   const disconnect = async (id) => {
     await api.disconnectProviderCalendar(id);
     await load();
+  };
+
+  const toggleExpanded = (id) => {
+    setExpanded((s) => {
+      const next = new Set(s);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
   };
 
   return (
@@ -247,7 +440,16 @@ export default function Providers() {
                     </Pill>
                   ))
                 )}
+                <button
+                  onClick={() => toggleExpanded(p.id)}
+                  className="ml-auto flex items-center gap-1 text-xs font-semibold"
+                  style={{ color: C.inkSoft }}
+                >
+                  Schedule & availability
+                  {expanded.has(p.id) ? <ChevronUp size={13} /> : <ChevronDown size={13} />}
+                </button>
               </div>
+              {expanded.has(p.id) && <ProviderDetails providerId={p.id} />}
               </div>
             );
           })}

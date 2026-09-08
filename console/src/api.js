@@ -43,4 +43,9 @@ export const api = {
     req(`/api/providers/${id}/email`, { method: "PUT", body: JSON.stringify({ email }) }),
   connectProviderCalendarUrl: (id) => `/api/providers/${id}/google/connect`,
   disconnectProviderCalendar: (id) => req(`/api/providers/${id}/calendar`, { method: "DELETE" }),
+  listProviderAppointments: (id) => req(`/api/providers/${id}/appointments`),
+  listProviderBlocks: (id) => req(`/api/providers/${id}/blocks`),
+  createProviderBlock: (id, block) =>
+    req(`/api/providers/${id}/blocks`, { method: "POST", body: JSON.stringify(block) }),
+  deleteProviderBlock: (id, blockId) => req(`/api/providers/${id}/blocks/${blockId}`, { method: "DELETE" }),
 };

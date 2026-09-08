@@ -101,7 +101,22 @@ CREATE TABLE IF NOT EXISTS appointments (
     start_at TEXT NOT NULL,
     end_at TEXT NOT NULL,
     status TEXT NOT NULL DEFAULT 'scheduled',
-    note TEXT
+    note TEXT,
+    created_at TEXT
+);
+
+-- A provider's own overrides to the default Mon-Fri business-hours schedule, set directly in the
+-- console rather than by editing their connected Google Calendar. 'unavailable' carves out time
+-- the agent must never offer (e.g. a standing lunch break or a day off); 'available' opens up
+-- extra bookable time outside the default hours/days (e.g. a Saturday morning clinic).
+CREATE TABLE IF NOT EXISTS provider_blocks (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    provider_id INTEGER NOT NULL REFERENCES providers(id),
+    kind TEXT NOT NULL,
+    start_at TEXT NOT NULL,
+    end_at TEXT NOT NULL,
+    reason TEXT,
+    created_at TEXT NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS conversations (
@@ -189,6 +204,10 @@ def _migrate(c: sqlite3.Connection) -> None:
     if "specialization" not in existing_cols:
         c.execute("ALTER TABLE providers ADD COLUMN specialization TEXT")
 
+    appt_cols = {row["name"] for row in c.execute("PRAGMA table_info(appointments)")}
+    if "created_at" not in appt_cols:
+        c.execute("ALTER TABLE appointments ADD COLUMN created_at TEXT")
+
 
 def _seed(c: sqlite3.Connection) -> None:
     c.execute(
@@ -235,14 +254,14 @@ def _seed(c: sqlite3.Connection) -> None:
     okafor_id, kayla_id = 1, 2
     tomorrow = (date.today() + timedelta(days=1)).isoformat()
     c.execute(
-        "INSERT INTO appointments (patient_id, provider_id, appt_type_code, start_at, end_at, status) "
-        "VALUES (1, ?, 'D1110', ?, ?, 'scheduled')",
-        (kayla_id, f"{tomorrow}T09:00:00", f"{tomorrow}T10:00:00"),
+        "INSERT INTO appointments (patient_id, provider_id, appt_type_code, start_at, end_at, status, created_at) "
+        "VALUES (1, ?, 'D1110', ?, ?, 'scheduled', ?)",
+        (kayla_id, f"{tomorrow}T09:00:00", f"{tomorrow}T10:00:00", now),
     )
     c.execute(
-        "INSERT INTO appointments (patient_id, provider_id, appt_type_code, start_at, end_at, status) "
-        "VALUES (2, ?, 'D0150', ?, ?, 'scheduled')",
-        (okafor_id, f"{tomorrow}T10:00:00", f"{tomorrow}T11:00:00"),
+        "INSERT INTO appointments (patient_id, provider_id, appt_type_code, start_at, end_at, status, created_at) "
+        "VALUES (2, ?, 'D0150', ?, ?, 'scheduled', ?)",
+        (okafor_id, f"{tomorrow}T10:00:00", f"{tomorrow}T11:00:00", now),
     )
 
 
@@ -309,6 +328,23 @@ class Slot:
     provider_name: str
 
 
+def _subtract_interval(
+    windows: list[tuple[datetime, datetime]], b_start: datetime, b_end: datetime
+) -> list[tuple[datetime, datetime]]:
+    """Remove [b_start, b_end) from every window, splitting a window in two if the cut falls in
+    its middle."""
+    result = []
+    for w_start, w_end in windows:
+        if b_end <= w_start or b_start >= w_end:
+            result.append((w_start, w_end))
+            continue
+        if b_start > w_start:
+            result.append((w_start, b_start))
+        if b_end < w_end:
+            result.append((b_end, w_end))
+    return result
+
+
 def compute_slots(
     appt_type_code: str,
     earliest: date,
@@ -332,6 +368,7 @@ def compute_slots(
         if not candidate_providers:
             return []
         busy_by_provider = {}
+        blocks_by_provider = {}
         for provider in candidate_providers:
             existing = c.execute(
                 "SELECT start_at, end_at FROM appointments WHERE provider_id = ? AND status = 'scheduled'",
@@ -339,6 +376,14 @@ def compute_slots(
             ).fetchall()
             busy_by_provider[provider["id"]] = [
                 (datetime.fromisoformat(r["start_at"]), datetime.fromisoformat(r["end_at"])) for r in existing
+            ]
+            blocks = c.execute(
+                "SELECT kind, start_at, end_at FROM provider_blocks WHERE provider_id = ?",
+                (provider["id"],),
+            ).fetchall()
+            blocks_by_provider[provider["id"]] = [
+                (r["kind"], datetime.fromisoformat(r["start_at"]), datetime.fromisoformat(r["end_at"]))
+                for r in blocks
             ]
 
     slots: list[Slot] = []
@@ -348,12 +393,33 @@ def compute_slots(
         if len(slots) >= limit:
             break
         busy = busy_by_provider[provider["id"]]
+        blocks = blocks_by_provider[provider["id"]]
         day = earliest
         while day <= latest and len(slots) < limit:
-            if day.weekday() < 5:  # Mon-Fri
-                cursor = datetime.combine(day, datetime.min.time()).replace(hour=BUSINESS_START_HOUR)
-                end_of_day = datetime.combine(day, datetime.min.time()).replace(hour=BUSINESS_END_HOUR)
-                while cursor + duration <= end_of_day and len(slots) < limit:
+            day_start = datetime.combine(day, datetime.min.time())
+            day_end = day_start + timedelta(days=1)
+            # Default schedule: business hours on weekdays, nothing on weekends — then a
+            # provider's own overrides adjust that per day. 'available' blocks add windows outside
+            # the default (an extra Saturday clinic, a later evening); 'unavailable' blocks carve
+            # windows out (a lunch break, a day off) regardless of whether they fall inside or
+            # outside the default hours.
+            windows = (
+                [(day_start.replace(hour=BUSINESS_START_HOUR), day_start.replace(hour=BUSINESS_END_HOUR))]
+                if day.weekday() < 5
+                else []
+            )
+            for kind, b_start, b_end in blocks:
+                if b_end <= day_start or b_start >= day_end:
+                    continue
+                if kind == "available":
+                    windows.append((max(b_start, day_start), min(b_end, day_end)))
+            for kind, b_start, b_end in blocks:
+                if kind == "unavailable":
+                    windows = _subtract_interval(windows, b_start, b_end)
+
+            for w_start, w_end in windows:
+                cursor = w_start
+                while cursor + duration <= w_end and len(slots) < limit:
                     if time_of_day == "morning" and cursor.hour >= 12:
                         cursor += duration
                         continue
@@ -395,9 +461,9 @@ def book_appointment(patient_id: int, slot_id: str, appt_type_code: str, note: s
         if conflict:
             raise SlotTaken(slot_id)
         cur = c.execute(
-            "INSERT INTO appointments (patient_id, provider_id, appt_type_code, start_at, end_at, status, note) "
-            "VALUES (?, ?, ?, ?, ?, 'scheduled', ?)",
-            (patient_id, provider_id, appt_type_code, start_at.isoformat(), end_at.isoformat(), note),
+            "INSERT INTO appointments (patient_id, provider_id, appt_type_code, start_at, end_at, status, note, created_at) "
+            "VALUES (?, ?, ?, ?, ?, 'scheduled', ?, ?)",
+            (patient_id, provider_id, appt_type_code, start_at.isoformat(), end_at.isoformat(), note, datetime.now().isoformat()),
         )
         provider = c.execute("SELECT name FROM providers WHERE id = ?", (provider_id,)).fetchone()
         return {
@@ -708,3 +774,55 @@ def disconnect_provider_calendar(provider_id: int) -> None:
             "UPDATE providers SET google_refresh_token = NULL, calendar_connected_at = NULL WHERE id = ?",
             (provider_id,),
         )
+
+
+def list_provider_appointments(provider_id: int, limit: int = 15) -> list[dict]:
+    """Recent bookings for one provider — who, what, when, and when it was booked — shown in the
+    console so a dentist can see activity without opening the mock-PMS calendar directly."""
+    with _conn() as c:
+        rows = c.execute(
+            "SELECT a.id, a.start_at, a.end_at, a.status, a.created_at, "
+            "t.name AS appt_type_name, p.first_name, p.last_name "
+            "FROM appointments a "
+            "JOIN appointment_types t ON t.code = a.appt_type_code "
+            "JOIN patients p ON p.id = a.patient_id "
+            "WHERE a.provider_id = ? "
+            "ORDER BY a.created_at IS NULL, a.created_at DESC, a.start_at DESC "
+            "LIMIT ?",
+            (provider_id, limit),
+        ).fetchall()
+    return [dict(r) for r in rows]
+
+
+# ─── provider availability overrides (block / open time without touching Calendar) ────────────
+
+
+def list_provider_blocks(provider_id: int) -> list[dict]:
+    with _conn() as c:
+        rows = c.execute(
+            "SELECT * FROM provider_blocks WHERE provider_id = ? ORDER BY start_at", (provider_id,)
+        ).fetchall()
+    return [dict(r) for r in rows]
+
+
+def get_provider_block(block_id: int) -> dict | None:
+    with _conn() as c:
+        row = c.execute("SELECT * FROM provider_blocks WHERE id = ?", (block_id,)).fetchone()
+    return dict(row) if row else None
+
+
+def create_provider_block(provider_id: int, kind: str, start_at: str, end_at: str, reason: str = "") -> int:
+    if kind not in ("available", "unavailable"):
+        raise ValueError("kind must be 'available' or 'unavailable'")
+    with _conn() as c:
+        cur = c.execute(
+            "INSERT INTO provider_blocks (provider_id, kind, start_at, end_at, reason, created_at) "
+            "VALUES (?, ?, ?, ?, ?, ?)",
+            (provider_id, kind, start_at, end_at, reason or None, datetime.now().isoformat()),
+        )
+        return cur.lastrowid
+
+
+def delete_provider_block(block_id: int) -> None:
+    with _conn() as c:
+        c.execute("DELETE FROM provider_blocks WHERE id = ?", (block_id,))

@@ -177,6 +177,37 @@ def api_disconnect_provider_calendar(provider_id: int):
     return {"ok": True}
 
 
+@app.get("/api/providers/{provider_id}/appointments")
+def api_list_provider_appointments(provider_id: int):
+    return store.list_provider_appointments(provider_id)
+
+
+class ProviderBlockCreate(BaseModel):
+    kind: str  # "available" (extra open time) or "unavailable" (blocked off)
+    start_at: str
+    end_at: str
+    reason: str = ""
+
+
+@app.get("/api/providers/{provider_id}/blocks")
+def api_list_provider_blocks(provider_id: int):
+    return store.list_provider_blocks(provider_id)
+
+
+@app.post("/api/providers/{provider_id}/blocks")
+def api_create_provider_block(provider_id: int, body: ProviderBlockCreate):
+    if body.kind not in ("available", "unavailable"):
+        raise HTTPException(status_code=422, detail="kind must be 'available' or 'unavailable'")
+    block_id = store.create_provider_block(provider_id, body.kind, body.start_at, body.end_at, body.reason)
+    return store.get_provider_block(block_id)
+
+
+@app.delete("/api/providers/{provider_id}/blocks/{block_id}")
+def api_delete_provider_block(provider_id: int, block_id: int):
+    store.delete_provider_block(block_id)
+    return {"ok": True}
+
+
 # Bare-bones test client (no console needed), kept for quick debugging.
 app.mount("/legacy", StaticFiles(directory="static", html=True), name="legacy")
 
