@@ -2,7 +2,7 @@ import { useEffect, useState } from "react";
 import { Calendar, CalendarCheck, Info, Plus, Trash2 } from "lucide-react";
 import { api } from "../api";
 import { C } from "../theme";
-import { Btn, Callout, Card, CardHead } from "../components/primitives";
+import { Btn, Callout, Card, CardHead, Pill } from "../components/primitives";
 
 const CREDENTIALS = ["DDS", "RDH"];
 const CREDENTIAL_LABEL = { DDS: "DDS — Dentist", RDH: "RDH — Hygienist" };
@@ -89,14 +89,24 @@ function AddProviderForm({ onAdded }) {
 
 export default function Providers() {
   const [providers, setProviders] = useState([]);
+  const [apptTypes, setApptTypes] = useState([]);
   const [drafts, setDrafts] = useState({});
   const [banner, setBanner] = useState(null);
 
-  const load = () =>
+  const load = () => {
     api.listProviders().then((rows) => {
       setProviders(rows);
       setDrafts(Object.fromEntries(rows.map((r) => [r.id, { name: r.name, specialization: r.specialization || "", email: r.email || "" }])));
     });
+    api.listAppointmentTypes().then(setApptTypes);
+  };
+
+  // What a provider can actually be booked for by the agent: appointment types whose required
+  // credential matches theirs, and that the agent is allowed to book at all (agent_may_book).
+  // This is the exact rule compute_slots uses — shown here so it's never a silent surprise like
+  // "no slots" for a provider whose credential just doesn't match the appointment type.
+  const bookableFor = (provider) =>
+    apptTypes.filter((t) => t.provider_class === provider.credential && t.agent_may_book);
 
   useEffect(() => {
     load();
@@ -139,7 +149,9 @@ export default function Providers() {
         Each dentist connects their own Google Calendar once. When the voice agent books an
         appointment with them, it adds the event directly to their calendar — separate from the
         mock-PMS appointment record. The agent also uses each provider's specialization to route
-        callers to the right specialist during a call.
+        callers to the right specialist during a call. A provider's credential (DDS/RDH) also
+        determines which appointment types they're eligible for at all — see "Books" below each
+        provider — an open calendar doesn't help if no appointment type requires their credential.
       </Callout>
       {banner && (
         <div
@@ -158,12 +170,10 @@ export default function Providers() {
         <div>
           {providers.map((p) => {
             const d = drafts[p.id] || { name: "", specialization: "", email: "" };
+            const bookable = bookableFor(p);
             return (
-              <div
-                key={p.id}
-                className="px-5 py-4 flex flex-wrap items-center gap-3"
-                style={{ borderTop: `1px solid ${C.line}` }}
-              >
+              <div key={p.id} className="px-5 py-4" style={{ borderTop: `1px solid ${C.line}` }}>
+              <div className="flex flex-wrap items-center gap-3">
                 <input
                   value={d.name}
                   onChange={(e) => setDrafts((s) => ({ ...s, [p.id]: { ...s[p.id], name: e.target.value } }))}
@@ -217,6 +227,23 @@ export default function Providers() {
                 >
                   <Trash2 size={15} />
                 </button>
+              </div>
+              <div className="flex flex-wrap items-center gap-1.5 mt-2.5 pl-1">
+                <span className="text-xs" style={{ color: C.muted }}>
+                  Books:
+                </span>
+                {bookable.length === 0 ? (
+                  <span className="text-xs italic" style={{ color: C.muted }}>
+                    nothing — no bookable appointment type requires {p.credential}
+                  </span>
+                ) : (
+                  bookable.map((t) => (
+                    <Pill key={t.code} tone="neutral">
+                      {t.name}
+                    </Pill>
+                  ))
+                )}
+              </div>
               </div>
             );
           })}
