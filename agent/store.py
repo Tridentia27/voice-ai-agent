@@ -9,13 +9,16 @@ PMS adapter without touching the agent's tool-calling logic.
 from __future__ import annotations
 
 import json
+import os
 import sqlite3
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from pathlib import Path
 
-DB_PATH = Path(__file__).parent / "squawkvoice.db"
+# DATA_DIR points at Render's persistent disk in production (survives redeploys); local dev has
+# no such disk mounted, so it falls back to sitting next to this file, same as before.
+DB_PATH = Path(os.environ.get("DATA_DIR", Path(__file__).parent)) / "squawkvoice.db"
 
 DEFAULT_INSTRUCTIONS = {
     "front_desk": """You are the AI front desk for Meridian Dental Brookline, answering the phone by voice.

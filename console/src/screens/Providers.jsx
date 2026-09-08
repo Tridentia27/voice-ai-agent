@@ -213,7 +213,11 @@ export default function Providers() {
                     </Btn>
                   </div>
                 ) : (
-                  <a href={p.email ? api.connectProviderCalendarUrl(p.id) : undefined}>
+                  <a
+                    href={p.email ? api.connectProviderCalendarUrl(p.id) : undefined}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                  >
                     <Btn small icon={Calendar} disabled={!p.email}>
                       Connect Calendar
                     </Btn>

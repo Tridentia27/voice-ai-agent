@@ -111,8 +111,11 @@ The agent and server share one local SQLite file (mock PMS + call history + cons
 deployed to separate infrastructure — the agent to LiveKit Cloud's dedicated agent hosting, the
 server to Render — they'd have no shared disk and the console would show an empty Inbox forever.
 So instead, **both run as one Render service**, sharing one container's filesystem via `start.sh`.
-Tradeoff: on Render's free tier the SQLite data is ephemeral — wiped on redeploy or after a cold
-restart. Fine for a demo; if that matters later, swap in a real hosted Postgres.
+
+The SQLite file lives on a **persistent disk** (`/var/data`, set via the `DATA_DIR` env var —
+`agent/store.py` falls back to sitting next to itself if `DATA_DIR` is unset, which is what happens
+locally), so it survives redeploys and restarts instead of resetting to seed data each time. Persistent
+disks need a paid Render plan and only work with a single instance — both already true here.
 
 Render's native Python runtime has no Node/npm to build the console there, so the console is built
 **locally** and its output (`console/dist`) is committed to the repo as a plain static asset —

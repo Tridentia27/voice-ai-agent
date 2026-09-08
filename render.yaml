@@ -2,12 +2,20 @@ services:
   - type: web
     name: squawkvoice-dental
     runtime: python
-    plan: free
+    # Free tier OOM-crash-loops under livekit-agents' memory footprint (see README) — Standard
+    # (2GB) is the minimum that's actually held up. Persistent disks below also require a paid plan.
+    plan: standard
     buildCommand: pip install -r agent/requirements.txt -r server/requirements.txt
     startCommand: bash start.sh
+    disk:
+      name: squawkvoice-data
+      mountPath: /var/data
+      sizeGB: 1
     envVars:
       - key: PYTHON_VERSION
         value: 3.12.7
+      - key: DATA_DIR
+        value: /var/data
       - key: LIVEKIT_URL
         sync: false
       - key: LIVEKIT_API_KEY
@@ -15,4 +23,8 @@ services:
       - key: LIVEKIT_API_SECRET
         sync: false
       - key: ANTHROPIC_API_KEY
+        sync: false
+      - key: GOOGLE_OAUTH_CLIENT_ID
+        sync: false
+      - key: GOOGLE_OAUTH_CLIENT_SECRET
         sync: false
