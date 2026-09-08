@@ -32,12 +32,22 @@ async def entrypoint(ctx: JobContext):
         # acoustics, not just silence duration) over plain VAD when it's available.
         llm=anthropic.LLM(model="claude-haiku-4-5-20251001"),
         tts=inference.TTS(model="inworld/inworld-tts-2", voice="Ashley", language="en"),
-        # Barge-in (interruption) is on by default; made explicit here rather than left implicit.
-        # Tuned down from the 0.5s defaults for snappier turn-taking — safe to do now that the
-        # turn-detector (not a fixed silence delay) is doing the semantic heavy lifting.
-        allow_interruptions=True,
-        min_interruption_duration=0.4,
-        min_endpointing_delay=0.4,
+        # turn_handling replaces the deprecated top-level allow_interruptions/
+        # min_interruption_duration/min_endpointing_delay kwargs (removed in v2.0). "adaptive" mode
+        # falls back to plain VAD automatically if the deployment doesn't support it — safe to
+        # request unconditionally. resume_false_interruption is the important part: a false
+        # positive (agent's own reply misread as the caller interrupting) resumes the cut-off
+        # speech instead of leaving it truncated, which the old flat kwargs had no way to do.
+        turn_handling={
+            "interruption": {
+                "enabled": True,
+                "mode": "adaptive",
+                "min_duration": 0.4,
+                "resume_false_interruption": True,
+                "false_interruption_timeout": 2.0,
+            },
+            "endpointing": {"min_delay": 0.4},
+        },
     )
 
     @session.on("conversation_item_added")
