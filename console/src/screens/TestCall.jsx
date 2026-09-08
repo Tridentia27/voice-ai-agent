@@ -13,7 +13,10 @@ export default function TestCall() {
   const audioContainerRef = useRef(null);
 
   useEffect(() => {
-    if (!conversationId || status === "disconnected") return;
+    // Deliberately does NOT depend on `status` — a transient LiveKit connection-state flicker
+    // shouldn't silently kill polling for a call that's still being recorded. Polling only stops
+    // when conversationId itself changes (a new call) or this component unmounts.
+    if (!conversationId) return;
     let cancelled = false;
     const load = () => api.getConversation(conversationId).then((d) => !cancelled && setDetail(d)).catch(() => {});
     load();
@@ -22,7 +25,7 @@ export default function TestCall() {
       cancelled = true;
       clearInterval(id);
     };
-  }, [conversationId, status]);
+  }, [conversationId]);
 
   // Defensive cleanup: only matters if this component ever actually unmounts (it stays mounted
   // across tab switches by design — see App.jsx — but Vite's hot-reload can still remount it).
