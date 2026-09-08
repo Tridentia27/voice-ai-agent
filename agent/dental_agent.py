@@ -22,6 +22,18 @@ import store
 import triage
 
 
+def _grounded_instructions(role: str) -> str:
+    """The stored prompt plus the real current date — the model otherwise has no way to know
+    "today" and has to guess, which produced malformed (e.g. inverted) date ranges passed to
+    get_availability that silently returned zero slots and got misread as "fully booked"."""
+    today = date.today()
+    return (
+        f"{store.get_agent_config(role)}\n\n"
+        f"Today's date is {today.isoformat()} ({today.strftime('%A')}). Use this as the ground "
+        "truth for any relative date the caller gives you (e.g. \"next Tuesday\", \"in two weeks\")."
+    )
+
+
 class SharedState:
     """Carried across handoffs within one call — conversation id and the identified patient."""
 
@@ -106,7 +118,7 @@ def _do_end_conversation(shared: SharedState, outcome: str, summary: str) -> str
 
 class FrontDeskAgent(Agent):
     def __init__(self, shared: SharedState, chat_ctx=None):
-        super().__init__(instructions=store.get_agent_config("front_desk"), chat_ctx=chat_ctx)
+        super().__init__(instructions=_grounded_instructions("front_desk"), chat_ctx=chat_ctx)
         self.shared = shared
         self.shared.current_agent = "front_desk"
 
@@ -209,7 +221,7 @@ class FrontDeskAgent(Agent):
 
 class SchedulerAgent(Agent):
     def __init__(self, shared: SharedState, chat_ctx=None):
-        super().__init__(instructions=store.get_agent_config("scheduler"), chat_ctx=chat_ctx)
+        super().__init__(instructions=_grounded_instructions("scheduler"), chat_ctx=chat_ctx)
         self.shared = shared
         self.shared.current_agent = "scheduler"
 
@@ -306,14 +318,27 @@ class SchedulerAgent(Agent):
                 check any provider qualified for this appointment type.
         """
         normalized_tod = time_of_day if time_of_day in ("morning", "afternoon") else "any"
-        slots = store.compute_slots(
-            appointment_type,
-            date.fromisoformat(earliest_date),
-            date.fromisoformat(latest_date),
-            normalized_tod,
-            provider_name=provider_name,
-        )
-        _record(self.shared, "get_availability", {"appointment_type": appointment_type}, "ok", f"{len(slots)} slots found")
+        args = {
+            "appointment_type": appointment_type,
+            "earliest_date": earliest_date,
+            "latest_date": latest_date,
+            "time_of_day": time_of_day,
+            "provider_name": provider_name,
+        }
+        earliest = date.fromisoformat(earliest_date)
+        latest = date.fromisoformat(latest_date)
+        if earliest > latest:
+            # A malformed range silently returns zero slots from compute_slots, which reads to
+            # the caller as "fully booked" when it's actually just a bad query — surface it as an
+            # error instead so the model retries with a sane range rather than reporting a false
+            # negative.
+            _record(self.shared, "get_availability", args, "error", "earliest_date after latest_date")
+            raise ToolError(
+                f"earliest_date ({earliest_date}) is after latest_date ({latest_date}) — that's an "
+                "invalid range, not an empty calendar. Recompute both dates relative to today and try again."
+            )
+        slots = store.compute_slots(appointment_type, earliest, latest, normalized_tod, provider_name=provider_name)
+        _record(self.shared, "get_availability", args, "ok", f"{len(slots)} slots found")
         if not slots:
             return "No availability found in that window. Ask if a wider date range works."
         lines = [f"- slot_id={s.slot_id}: {_fmt_dt(s.start_at)} with {s.provider_name}" for s in slots]
