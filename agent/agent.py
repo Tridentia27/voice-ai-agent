@@ -68,6 +68,11 @@ async def entrypoint(ctx: JobContext):
 
 
 if __name__ == "__main__":
+    # agent_name enables explicit dispatch, required for the PSTN dispatch rule to reach this
+    # worker — but it also means automatic (nameless) dispatch stops working entirely, so the
+    # server's /token endpoint must now explicitly request this same agent for browser calls too
+    # (see server/main.py) or they'd silently connect to a room with no agent ever dispatched.
+    #
     # Render is now on the Standard plan (2GB RAM), so there's no need to pay the cold-start
     # latency tax on every call (num_idle_processes=0) — pre-warm one process instead.
-    cli.run_app(WorkerOptions(entrypoint_fnc=entrypoint, num_idle_processes=1))
+    cli.run_app(WorkerOptions(entrypoint_fnc=entrypoint, agent_name="dental-front-desk", num_idle_processes=1))

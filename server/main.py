@@ -46,6 +46,13 @@ def get_token(identity: str = "user", room: Optional[str] = None):
         .with_identity(identity)
         .with_name(identity)
         .with_grants(api.VideoGrants(room_join=True, room=room))
+        # The worker now registers with agent_name="dental-front-desk" (required so the PSTN SIP
+        # dispatch rule can explicitly target it), which disables automatic/nameless dispatch
+        # entirely. Browser-issued tokens must request the same agent explicitly or they'd join a
+        # room with no agent ever dispatched into it.
+        .with_room_config(
+            api.RoomConfiguration(agents=[api.RoomAgentDispatch(agent_name="dental-front-desk")])
+        )
         .to_jwt()
     )
     return {"token": token, "url": LIVEKIT_URL, "room": room}
