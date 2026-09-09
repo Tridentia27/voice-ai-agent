@@ -11,9 +11,10 @@ EmergencyTransferAgent — reached only via a deterministic handoff when triage 
 
 from __future__ import annotations
 
+import asyncio
 import re
 from datetime import date, datetime
-from typing import Literal, Optional
+from typing import Awaitable, Callable, Literal, Optional
 
 from livekit.agents import Agent, RunContext, function_tool
 from livekit.agents.llm import ToolError
@@ -60,13 +61,18 @@ def _dynamic_tools_for(agent_id: str, shared: "SharedState") -> list:
 
 
 def _grounded_instructions(role: str) -> str:
-    """The stored prompt plus the real current date — the model otherwise has no way to know
-    "today" and has to guess, which produced malformed (e.g. inverted) date ranges passed to
-    get_availability that silently returned zero slots and got misread as "fully booked"."""
-    today = date.today()
+    """The stored prompt plus the real current date and time, in the practice's own timezone
+    (Pacific) — not the server's (Render runs in UTC, and date.today()/datetime.now() gave the
+    model the wrong calendar day for a chunk of every evening, plus no way to know that a slot
+    earlier today had already passed). The model otherwise has no way to know "today" and has to
+    guess, which produced malformed (e.g. inverted) date ranges passed to get_availability that
+    silently returned zero slots and got misread as "fully booked"."""
+    now = store.practice_now()
+    today = now.date()
     return (
         f"{store.get_agent_config(role)}\n\n"
-        f"Today's date is {today.isoformat()} ({today.strftime('%A')}). Use this as the ground "
+        f"Right now it's {now.strftime('%-I:%M %p')} on {today.strftime('%A')}, {today.isoformat()} "
+        "(Pacific time — the practice's own timezone). Use this as the ground "
         "truth for any relative date the caller gives you (e.g. \"next Tuesday\", \"in two weeks\")."
     )
 
@@ -78,6 +84,10 @@ class SharedState:
         self.conversation_id = conversation_id
         self.matched_patient_id: Optional[int] = None
         self.current_agent = "front_desk"
+        # Set by agent.py's entrypoint once the session/room exist — lets end_conversation
+        # actually hang up (delete the room) instead of leaving the call connected until the
+        # caller manually hangs up on their end.
+        self.on_ended: Optional[Callable[[], Awaitable[None]]] = None
 
 
 def _fmt_dt(dt: datetime) -> str:
@@ -160,6 +170,12 @@ def _do_transfer_to_human(shared: SharedState, reason: str, target: str) -> str:
 def _do_end_conversation(shared: SharedState, outcome: str, summary: str) -> str:
     store.end_conversation(shared.conversation_id, outcome, summary)
     _record(shared, "end_conversation", {"outcome": outcome}, "ok", summary)
+    if shared.on_ended:
+        # Scheduled, not awaited: this runs inside a tool call, and the model's goodbye was
+        # already spoken in the turn before this tool was called (per every end_conversation
+        # docstring) — on_ended itself waits for the session to go fully idle before hanging up,
+        # so scheduling it here rather than blocking this call doesn't risk cutting anything off.
+        asyncio.create_task(shared.on_ended())
     return "Conversation closed."
 
 
@@ -628,10 +644,12 @@ class DynamicAgent(Agent):
         row = store.get_custom_agent(agent_id)
         if row is None:
             raise ToolError(f"Agent '{agent_id}' does not exist.")
-        today = date.today()
+        now = store.practice_now()
+        today = now.date()
         instructions = (
             f"{row['instructions']}\n\n"
-            f"Today's date is {today.isoformat()} ({today.strftime('%A')})."
+            f"Right now it's {now.strftime('%-I:%M %p')} on {today.strftime('%A')}, {today.isoformat()} "
+            "(Pacific time)."
         )
         super().__init__(instructions=instructions, chat_ctx=chat_ctx, tools=_dynamic_tools_for(agent_id, shared))
         self.agent_id = agent_id

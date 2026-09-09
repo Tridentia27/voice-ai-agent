@@ -21,6 +21,23 @@ async def entrypoint(ctx: JobContext):
     store.create_conversation(conversation_id, channel="voice")
     shared = SharedState(conversation_id)
 
+    async def _hangup():
+        # Actually end the call once the conversation is done, instead of leaving the room open
+        # until the caller manually hangs up — wait for any in-flight speech (the tool result
+        # itself, if the model says anything more after "Conversation closed.") to finish first,
+        # then delete the room outright so every participant (browser tester or a real phone
+        # caller) is disconnected, not just the agent.
+        try:
+            await session.wait_for_idle()
+        except Exception:
+            logger.debug("wait_for_idle failed before hangup; deleting the room anyway", exc_info=True)
+        try:
+            await ctx.delete_room()
+        except Exception:
+            logger.warning("failed to delete room after call ended", exc_info=True)
+
+    shared.on_ended = _hangup
+
     session = AgentSession(
         vad=silero.VAD.load(),
         # STT/TTS run through LiveKit Inference: billed via LiveKit Cloud, no separate

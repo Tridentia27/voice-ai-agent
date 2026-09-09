@@ -10,11 +10,32 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import sqlite3
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from pathlib import Path
+from zoneinfo import ZoneInfo
+
+# The practice (and every caller) is Pacific time, but the server's own clock is UTC (Render runs
+# its containers in UTC) — using date.today()/datetime.now() directly grounded the agent in the
+# wrong calendar day for roughly 7-8 hours out of every 24 (the UTC date rolls over at 5-6pm
+# Pacific), and let compute_slots offer business-hours slots earlier today that had already
+# passed, since it had no notion of the current time at all. Every "what day/time is it right
+# now" reference in this module goes through these two helpers instead of the raw stdlib calls.
+PRACTICE_TZ = ZoneInfo("America/Los_Angeles")
+
+
+def practice_now() -> datetime:
+    """Current wall-clock time at the practice, as a naive datetime (no tzinfo) — naive because
+    every stored appointment/slot/block time in this app is itself a naive practice-local value,
+    and comparing them directly requires both sides to be naive."""
+    return datetime.now(PRACTICE_TZ).replace(tzinfo=None)
+
+
+def practice_today() -> date:
+    return practice_now().date()
 
 # DATA_DIR points at Render's persistent disk in production (survives redeploys); local dev has
 # no such disk mounted, so it falls back to sitting next to this file, same as before.
@@ -423,6 +444,7 @@ def compute_slots(
                 for r in blocks
             ]
 
+    now = practice_now()
     slots: list[Slot] = []
     # One provider at a time, in order — for a mock demo this is simpler than interleaving, and
     # a caller asking for a specific provider_name only ever has one candidate anyway.
@@ -457,6 +479,11 @@ def compute_slots(
             for w_start, w_end in windows:
                 cursor = w_start
                 while cursor + duration <= w_end and len(slots) < limit:
+                    if cursor < now:
+                        # A business-hours slot earlier today (or, in a stale query, an earlier
+                        # day entirely) that's already passed — never offer it.
+                        cursor += duration
+                        continue
                     if time_of_day == "morning" and cursor.hour >= 12:
                         cursor += duration
                         continue
@@ -594,7 +621,60 @@ def create_conversation(conversation_id: str, channel: str = "voice") -> None:
         )
 
 
+# ─── spoken-transcript cleanup ──────────────────────────────────────────────
+#
+# Callers spell things out for STT accuracy ("six five zero..." for a phone number, "V as in
+# Victor" for an email) — helpful for the live call, but unreadable in a written transcript.
+# Rewrite the two patterns that come up constantly (digit sequences, spelled-out emails) back into
+# their normal written form before storing a caller's turn.
+
+_DIGIT_WORDS = {
+    "zero": "0", "oh": "0", "one": "1", "two": "2", "three": "3", "four": "4",
+    "five": "5", "six": "6", "seven": "7", "eight": "8", "nine": "9",
+}
+_DIGIT_WORD_ALT = "|".join(_DIGIT_WORDS)
+_DIGIT_WORD_BOUNDED = rf"\b(?:{_DIGIT_WORD_ALT})\b"
+# The digit-word branch must be tried before the bare-single-letter branch, or "two" would match
+# its own leading "t" as a one-off spelled letter before the engine ever considers the multi-char
+# digit-word alternative.
+_SPELL_UNIT = rf"(?:{_DIGIT_WORD_BOUNDED}|[A-Za-z](?:\s+as\s+in\s+[A-Za-z]+)?)"
+_UNIT_FINDER = re.compile(rf"({_DIGIT_WORD_BOUNDED})|([A-Za-z])(?:\s+as\s+in\s+[A-Za-z]+)?", re.IGNORECASE)
+_EMAIL_RE = re.compile(
+    rf"((?:{_SPELL_UNIT}\s*,?\s*)+)at\s+([A-Za-z0-9-]+)\s+dot\s+([A-Za-z]+)", re.IGNORECASE
+)
+_DIGIT_RUN_RE = re.compile(rf"(?:{_DIGIT_WORD_BOUNDED}\s*,?\s*){{2,}}", re.IGNORECASE)
+
+
+def _spelled_run_to_chars(run_text: str) -> str:
+    parts = []
+    for m in _UNIT_FINDER.finditer(run_text):
+        parts.append(_DIGIT_WORDS[m.group(1).lower()] if m.group(1) else m.group(2))
+    return "".join(parts)
+
+
+def _email_sub(m: re.Match) -> str:
+    return f"{_spelled_run_to_chars(m.group(1))}@{m.group(2)}.{m.group(3)}"
+
+
+def _digit_run_sub(m: re.Match) -> str:
+    digits = "".join(_DIGIT_WORDS[w.lower()] for w in re.findall(_DIGIT_WORD_BOUNDED, m.group(0), re.IGNORECASE))
+    if len(digits) == 10:
+        return f"{digits[0:3]}-{digits[3:6]}-{digits[6:]}"
+    return digits
+
+
+def clean_spoken_text(text: str) -> str:
+    # Email reconstruction first — it consumes the digit words within its own span (e.g. a "two
+    # seven" suffix before "@gmail.com"), so it must run before the standalone digit-run collapse
+    # or that span would already be gone by the time this pass looks for it.
+    text = _EMAIL_RE.sub(_email_sub, text)
+    text = _DIGIT_RUN_RE.sub(_digit_run_sub, text)
+    return text
+
+
 def add_turn(conversation_id: str, speaker: str, text: str, agent: str = "front_desk") -> None:
+    if speaker == "caller":
+        text = clean_spoken_text(text)
     with _conn() as c:
         seq = c.execute(
             "SELECT COALESCE(MAX(seq), 0) + 1 FROM turns WHERE conversation_id = ?", (conversation_id,)

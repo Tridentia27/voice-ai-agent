@@ -2,3 +2,6 @@ fastapi
 uvicorn[standard]
 livekit-api
 python-dotenv
+# store.py (imported from agent/) uses zoneinfo — see agent/requirements.txt for why tzdata is
+# pinned here too; this server process needs the same fallback data source.
+tzdata

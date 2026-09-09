@@ -8,3 +8,8 @@ livekit-agents[silero,anthropic,turn-detector]~=1.0
 # Pin to the last compatible 0.x release until the plugin adds 1.x support.
 anthropic<1.0
 python-dotenv
+# store.py uses zoneinfo.ZoneInfo("America/Los_Angeles") to ground the agent in the practice's own
+# timezone rather than the server's (Render runs in UTC) — zoneinfo needs the IANA tz database,
+# which isn't guaranteed to be present on a minimal container image. This package is zoneinfo's
+# documented fallback data source; harmless if the system already has its own copy.
+tzdata
