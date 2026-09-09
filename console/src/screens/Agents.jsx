@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import { ArrowRight, Plus, Sparkles, Stethoscope, Trash2, Webhook } from "lucide-react";
 import { api } from "../api";
 import { C } from "../theme";
+import { formatCallerTime } from "../time";
 import { Btn, Card, CardHead, Pill, Toggle } from "../components/primitives";
 
 function BookingRules() {
@@ -106,7 +107,7 @@ function PromptEditor() {
           <Card key={c.role}>
             <CardHead
               title={ROLE_LABEL[c.role] || c.role}
-              sub={`Version ${c.version} · published ${new Date(c.published_at).toLocaleString()}`}
+              sub={`Version ${c.version} · published ${formatCallerTime(c.published_at)}`}
               right={
                 <Btn primary={dirty} disabled={!dirty || saving === c.role} onClick={() => publish(c.role)}>
                   {saving === c.role ? "Publishing…" : "Publish changes"}

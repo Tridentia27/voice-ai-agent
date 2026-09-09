@@ -38,6 +38,20 @@ app.add_middleware(
 )
 
 
+@app.middleware("http")
+async def _no_cache_html_shell(request: Request, call_next):
+    response = await call_next(request)
+    if request.url.path == "/":
+        # index.html references a content-hashed JS/CSS bundle whose filename changes on every
+        # console rebuild — the old bundle files get deleted from the repo each time, so a stale
+        # cached shell pointing at a filename that no longer exists would silently break the whole
+        # console (blank page, or a page stuck on whatever JS last loaded successfully) until a
+        # hard refresh. Force every navigation to revalidate the shell; the hashed asset files
+        # under /assets/ are unaffected and remain cacheable since their name itself changes.
+        response.headers["Cache-Control"] = "no-cache"
+    return response
+
+
 @app.get("/token")
 def get_token(identity: str = "user", room: Optional[str] = None):
     # A fresh room per call, not a shared one — a stuck/duplicate-registered

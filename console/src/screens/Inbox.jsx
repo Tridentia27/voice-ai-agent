@@ -2,6 +2,7 @@ import { useEffect, useMemo, useState } from "react";
 import { AlertTriangle, Check, Phone } from "lucide-react";
 import { api } from "../api";
 import { AGENT_LABEL, AGENT_TONE, C } from "../theme";
+import { formatCallerTime } from "../time";
 import { Card, CardHead, Pill } from "../components/primitives";
 
 const OUTCOME_TONE = {
@@ -24,15 +25,7 @@ const OUTCOME_LABEL = {
   abandoned: "Abandoned",
 };
 
-function fmtTime(iso) {
-  if (!iso) return "";
-  return new Date(iso).toLocaleString(undefined, {
-    month: "short",
-    day: "numeric",
-    hour: "numeric",
-    minute: "2-digit",
-  });
-}
+const fmtTime = formatCallerTime;
 
 export default function Inbox() {
   const [conversations, setConversations] = useState([]);

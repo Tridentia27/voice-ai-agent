@@ -2,20 +2,16 @@ import { useEffect, useState } from "react";
 import { Calendar, CalendarCheck, ChevronDown, ChevronUp, Info, Plus, Trash2 } from "lucide-react";
 import { api } from "../api";
 import { C } from "../theme";
+import { formatCallerTime, formatPracticeLocal } from "../time";
 import { Btn, Callout, Card, CardHead, Pill } from "../components/primitives";
 
 const CREDENTIALS = ["DDS", "RDH"];
 const CREDENTIAL_LABEL = { DDS: "DDS — Dentist", RDH: "RDH — Hygienist" };
 
-const fmt = (iso) =>
-  iso
-    ? new Date(iso).toLocaleString(undefined, {
-        month: "short",
-        day: "numeric",
-        hour: "numeric",
-        minute: "2-digit",
-      })
-    : "—";
+// Appointment/block start & end times are practice-local business hours (never converted); when
+// something was actually booked (created_at) is a real server-clock event, shown in caller time.
+const fmtSlot = (iso) => (iso ? formatPracticeLocal(iso) : "—");
+const fmtBookedAt = (iso) => (iso ? formatCallerTime(iso) : "—");
 
 // <input type="datetime-local"> wants "YYYY-MM-DDTHH:mm" in local time, no timezone suffix —
 // toISOString() would convert to UTC and shift the displayed time, so build it from local parts.
@@ -47,10 +43,10 @@ function RecentBookings({ providerId }) {
             {a.first_name} {a.last_name}
           </span>
           <span style={{ color: C.muted }}>· {a.appt_type_name}</span>
-          <span style={{ color: C.muted }}>· {fmt(a.start_at)}</span>
+          <span style={{ color: C.muted }}>· {fmtSlot(a.start_at)}</span>
           {a.status !== "scheduled" && <Pill tone={a.status === "cancelled" ? "bad" : "neutral"}>{a.status}</Pill>}
           <span className="ml-auto" style={{ color: C.muted }}>
-            booked {fmt(a.created_at)}
+            booked {fmtBookedAt(a.created_at)}
           </span>
         </div>
       ))}
@@ -105,7 +101,7 @@ function AvailabilityBlocks({ providerId }) {
             {b.kind === "unavailable" ? "Blocked" : "Open"}
           </Pill>
           <span style={{ color: C.ink }}>
-            {fmt(b.start_at)} – {fmt(b.end_at)}
+            {fmtSlot(b.start_at)} – {fmtSlot(b.end_at)}
           </span>
           {b.reason && <span style={{ color: C.muted }}>· {b.reason}</span>}
           <button onClick={() => remove(b.id)} className="ml-auto p-1 rounded" style={{ color: C.rust }} title="Remove">
