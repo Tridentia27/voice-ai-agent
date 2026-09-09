@@ -34,6 +34,7 @@ export const api = {
       body: JSON.stringify({ instructions }),
     }),
   getMetrics: () => req("/api/metrics"),
+  getAgentCatalog: () => req("/api/agent-catalog"),
   listProviders: () => req("/api/providers"),
   createProvider: (provider) => req("/api/providers", { method: "POST", body: JSON.stringify(provider) }),
   updateProvider: (id, fields) =>

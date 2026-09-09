@@ -18,6 +18,7 @@ load_dotenv()
 # across the agent's Python 3.12 venv and this server's Python 3.9 venv — one schema, one set of
 # queries, no duplicated database code between the two processes.
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "agent"))
+import agent_catalog  # noqa: E402
 import gcal  # noqa: E402
 import store  # noqa: E402
 
@@ -103,6 +104,11 @@ def api_publish_agent_config(role: str, body: AgentConfigUpdate):
 @app.get("/api/metrics")
 def api_get_metrics():
     return store.get_metrics()
+
+
+@app.get("/api/agent-catalog")
+def api_get_agent_catalog():
+    return agent_catalog.get_agent_catalog()
 
 
 @app.get("/api/providers")
