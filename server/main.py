@@ -1,4 +1,5 @@
 import os
+import sqlite3
 import sys
 import uuid
 from pathlib import Path
@@ -106,9 +107,175 @@ def api_get_metrics():
     return store.get_metrics()
 
 
+def _merged_agent_catalog() -> list:
+    """Built-in agents (from code) plus any console-created custom agents/skills/handoffs layered
+    on top — one list the Agent Studio UI can render without caring which half is which."""
+    agents = [dict(a, skills=list(a["skills"]), handoffs=list(a["handoffs"])) for a in agent_catalog.get_agent_catalog()]
+    by_id = {a["id"]: a for a in agents}
+
+    for ca in store.list_custom_agents():
+        entry = {
+            "id": ca["id"],
+            "name": ca["name"],
+            "description": ca["description"],
+            "entry_point": False,
+            "instructions_role": None,
+            "handoffs": [],
+            "skills": [],
+            "custom": True,
+        }
+        by_id[ca["id"]] = entry
+        agents.append(entry)
+
+    all_skills = {s["id"]: s for s in store.list_custom_skills(include_secrets=False)}
+    for agent_id, skill_ids in store.list_all_skill_links().items():
+        target = by_id.get(agent_id)
+        if not target:
+            continue
+        for sid in skill_ids:
+            skill = all_skills.get(sid)
+            if not skill:
+                continue
+            target["skills"].append(
+                {
+                    "name": skill["name"],
+                    "description": skill["description"],
+                    "custom": True,
+                    "skill_id": skill["id"],
+                    "webhook_url": skill["webhook_url"],
+                    "auth_type": skill["auth_type"],
+                }
+            )
+
+    for h in store.list_all_handoff_links():
+        target = by_id.get(h["from_agent_id"])
+        if not target:
+            continue
+        target["handoffs"].append(
+            {"to": h["to_agent_id"], "via": f"handoff_to_{h['to_agent_id']}", "condition": h["condition"], "custom": True}
+        )
+
+    return agents
+
+
 @app.get("/api/agent-catalog")
 def api_get_agent_catalog():
-    return agent_catalog.get_agent_catalog()
+    return _merged_agent_catalog()
+
+
+@app.get("/api/custom-skills")
+def api_list_custom_skills():
+    return store.list_custom_skills()
+
+
+class CustomSkillParam(BaseModel):
+    name: str
+    description: str = ""
+    required: bool = False
+
+
+class CustomSkillCreate(BaseModel):
+    name: str
+    description: str
+    webhook_url: str
+    auth_type: str = "none"
+    auth_username: str = ""
+    auth_password: str = ""
+    auth_token: str = ""
+    params: list[CustomSkillParam] = []
+
+
+@app.post("/api/custom-skills")
+def api_create_custom_skill(body: CustomSkillCreate):
+    if body.auth_type not in ("none", "basic", "bearer"):
+        raise HTTPException(status_code=422, detail="auth_type must be 'none', 'basic', or 'bearer'")
+    try:
+        skill_id = store.create_custom_skill(
+            body.name,
+            body.description,
+            body.webhook_url,
+            body.auth_type,
+            body.auth_username,
+            body.auth_password,
+            body.auth_token,
+            [p.model_dump() for p in body.params],
+        )
+    except sqlite3.IntegrityError:
+        raise HTTPException(status_code=409, detail=f"A skill named '{body.name}' already exists")
+    return store.get_custom_skill(skill_id, include_secrets=False)
+
+
+@app.delete("/api/custom-skills/{skill_id}")
+def api_delete_custom_skill(skill_id: int):
+    store.delete_custom_skill(skill_id)
+    return {"ok": True}
+
+
+@app.get("/api/custom-agents")
+def api_list_custom_agents():
+    return store.list_custom_agents()
+
+
+class CustomAgentCreate(BaseModel):
+    id: str
+    name: str
+    description: str
+    instructions: str
+
+
+@app.post("/api/custom-agents")
+def api_create_custom_agent(body: CustomAgentCreate):
+    slug = body.id.strip().lower().replace(" ", "_")
+    if not slug:
+        raise HTTPException(status_code=422, detail="id is required")
+    if slug in store.BUILT_IN_AGENT_IDS:
+        raise HTTPException(status_code=422, detail=f"'{slug}' is a built-in agent id and can't be reused")
+    try:
+        store.create_custom_agent(slug, body.name, body.description, body.instructions)
+    except sqlite3.IntegrityError:
+        raise HTTPException(status_code=409, detail=f"An agent with id '{slug}' already exists")
+    return store.get_custom_agent(slug)
+
+
+@app.delete("/api/custom-agents/{agent_id}")
+def api_delete_custom_agent(agent_id: str):
+    store.delete_custom_agent(agent_id)
+    return {"ok": True}
+
+
+class SkillLinkCreate(BaseModel):
+    agent_id: str
+    skill_id: int
+
+
+@app.post("/api/agent-skill-links")
+def api_link_skill(body: SkillLinkCreate):
+    store.link_skill(body.agent_id, body.skill_id)
+    return {"ok": True}
+
+
+@app.delete("/api/agent-skill-links/{agent_id}/{skill_id}")
+def api_unlink_skill(agent_id: str, skill_id: int):
+    store.unlink_skill(agent_id, skill_id)
+    return {"ok": True}
+
+
+class HandoffLinkCreate(BaseModel):
+    from_agent_id: str
+    to_agent_id: str
+    condition: str
+
+
+@app.post("/api/agent-handoff-links")
+def api_link_handoff(body: HandoffLinkCreate):
+    store.link_handoff(body.from_agent_id, body.to_agent_id, body.condition)
+    return {"ok": True}
+
+
+@app.delete("/api/agent-handoff-links/{from_agent_id}/{to_agent_id}")
+def api_unlink_handoff(from_agent_id: str, to_agent_id: str):
+    store.unlink_handoff(from_agent_id, to_agent_id)
+    return {"ok": True}
 
 
 @app.get("/api/providers")

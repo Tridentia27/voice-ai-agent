@@ -17,9 +17,45 @@ from typing import Literal, Optional
 from livekit.agents import Agent, RunContext, function_tool
 from livekit.agents.llm import ToolError
 
+import custom_skills
 import gcal
 import store
 import triage
+
+BUILT_IN_DISPLAY_NAMES = {
+    "front_desk": "Front Desk agent",
+    "scheduler": "Scheduler agent",
+    "emergency_transfer": "Emergency Transfer agent",
+}
+
+
+def _display_name(agent_id: str) -> str:
+    if agent_id in BUILT_IN_DISPLAY_NAMES:
+        return BUILT_IN_DISPLAY_NAMES[agent_id]
+    custom = store.get_custom_agent(agent_id)
+    return custom["name"] if custom else agent_id
+
+
+def instantiate_agent(agent_id: str, shared: "SharedState", chat_ctx=None) -> Agent:
+    """Resolve a handoff target by id — a built-in agent class, or a console-created custom
+    agent (Agent Studio Phase 2). Used both for the fixed handoffs wired in code below and for
+    any handoff a user has added between agents in the console."""
+    if agent_id == "front_desk":
+        return FrontDeskAgent(shared, chat_ctx=chat_ctx)
+    if agent_id == "scheduler":
+        return SchedulerAgent(shared, chat_ctx=chat_ctx)
+    if agent_id == "emergency_transfer":
+        return EmergencyTransferAgent(shared, chat_ctx=chat_ctx)
+    return DynamicAgent(agent_id, shared, chat_ctx=chat_ctx)
+
+
+def _dynamic_tools_for(agent_id: str, shared: "SharedState") -> list:
+    return custom_skills.build_dynamic_tools(
+        agent_id,
+        shared.conversation_id,
+        _display_name,
+        lambda to_id, chat_ctx: instantiate_agent(to_id, shared, chat_ctx),
+    )
 
 
 def _grounded_instructions(role: str) -> str:
@@ -118,7 +154,11 @@ def _do_end_conversation(shared: SharedState, outcome: str, summary: str) -> str
 
 class FrontDeskAgent(Agent):
     def __init__(self, shared: SharedState, chat_ctx=None):
-        super().__init__(instructions=_grounded_instructions("front_desk"), chat_ctx=chat_ctx)
+        super().__init__(
+            instructions=_grounded_instructions("front_desk"),
+            chat_ctx=chat_ctx,
+            tools=_dynamic_tools_for("front_desk", shared),
+        )
         self.shared = shared
         self.shared.current_agent = "front_desk"
 
@@ -221,7 +261,11 @@ class FrontDeskAgent(Agent):
 
 class SchedulerAgent(Agent):
     def __init__(self, shared: SharedState, chat_ctx=None):
-        super().__init__(instructions=_grounded_instructions("scheduler"), chat_ctx=chat_ctx)
+        super().__init__(
+            instructions=_grounded_instructions("scheduler"),
+            chat_ctx=chat_ctx,
+            tools=_dynamic_tools_for("scheduler", shared),
+        )
         self.shared = shared
         self.shared.current_agent = "scheduler"
 
@@ -524,3 +568,24 @@ class EmergencyTransferAgent(Agent):
         await self.session.say(triage.EMERGENT_SCRIPT, allow_interruptions=False)
         _do_transfer_to_human(self.shared, "EMERGENT triage", "on_call_clinical")
         _do_end_conversation(self.shared, "escalated", "Emergency triage — transferred to on-call clinical.")
+
+
+class DynamicAgent(Agent):
+    """A console-created agent (Agent Studio Phase 2): a prompt plus whichever webhook skills and
+    handoffs were wired to it in the console. No hardcoded tools of its own — everything it can do
+    comes from custom_skills.build_dynamic_tools, same as the extra tools layered onto the
+    built-in agents above."""
+
+    def __init__(self, agent_id: str, shared: SharedState, chat_ctx=None):
+        row = store.get_custom_agent(agent_id)
+        if row is None:
+            raise ToolError(f"Agent '{agent_id}' does not exist.")
+        today = date.today()
+        instructions = (
+            f"{row['instructions']}\n\n"
+            f"Today's date is {today.isoformat()} ({today.strftime('%A')})."
+        )
+        super().__init__(instructions=instructions, chat_ctx=chat_ctx, tools=_dynamic_tools_for(agent_id, shared))
+        self.agent_id = agent_id
+        self.shared = shared
+        self.shared.current_agent = agent_id

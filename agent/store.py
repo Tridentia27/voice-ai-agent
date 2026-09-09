@@ -165,6 +165,43 @@ CREATE TABLE IF NOT EXISTS triage_events (
     decided_by TEXT NOT NULL,
     at TEXT NOT NULL
 );
+
+-- Agent Studio Phase 2: user-defined webhook skills and agents, layered on top of the built-in
+-- agents/tools that live in code (dental_agent.py, described statically in agent_catalog.py).
+CREATE TABLE IF NOT EXISTS custom_skills (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT NOT NULL UNIQUE,
+    description TEXT NOT NULL,
+    webhook_url TEXT NOT NULL,
+    auth_type TEXT NOT NULL DEFAULT 'none',
+    auth_username TEXT,
+    auth_password TEXT,
+    auth_token TEXT,
+    params TEXT NOT NULL DEFAULT '[]',
+    created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS custom_agents (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    description TEXT NOT NULL,
+    instructions TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS agent_skill_links (
+    agent_id TEXT NOT NULL,
+    skill_id INTEGER NOT NULL REFERENCES custom_skills(id),
+    PRIMARY KEY (agent_id, skill_id)
+);
+
+CREATE TABLE IF NOT EXISTS agent_handoff_links (
+    from_agent_id TEXT NOT NULL,
+    to_agent_id TEXT NOT NULL,
+    condition TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (from_agent_id, to_agent_id)
+);
 """
 
 
@@ -826,3 +863,159 @@ def create_provider_block(provider_id: int, kind: str, start_at: str, end_at: st
 def delete_provider_block(block_id: int) -> None:
     with _conn() as c:
         c.execute("DELETE FROM provider_blocks WHERE id = ?", (block_id,))
+
+
+# ─── Agent Studio Phase 2: custom webhook skills + custom agents ──────────────────────────────
+
+BUILT_IN_AGENT_IDS = {"front_desk", "scheduler", "emergency_transfer"}
+
+_SKILL_SECRET_COLS = ("auth_password", "auth_token")
+
+
+def _redact_skill(row: dict) -> dict:
+    return {**row, **{col: ("•••" if row.get(col) else None) for col in _SKILL_SECRET_COLS}}
+
+
+def create_custom_skill(
+    name: str,
+    description: str,
+    webhook_url: str,
+    auth_type: str = "none",
+    auth_username: str = "",
+    auth_password: str = "",
+    auth_token: str = "",
+    params: list[dict] | None = None,
+) -> int:
+    if auth_type not in ("none", "basic", "bearer"):
+        raise ValueError("auth_type must be 'none', 'basic', or 'bearer'")
+    with _conn() as c:
+        cur = c.execute(
+            "INSERT INTO custom_skills "
+            "(name, description, webhook_url, auth_type, auth_username, auth_password, auth_token, params, created_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                name,
+                description,
+                webhook_url,
+                auth_type,
+                auth_username or None,
+                auth_password or None,
+                auth_token or None,
+                json.dumps(params or []),
+                datetime.now().isoformat(),
+            ),
+        )
+        return cur.lastrowid
+
+
+def list_custom_skills(include_secrets: bool = False) -> list[dict]:
+    with _conn() as c:
+        rows = [dict(r) for r in c.execute("SELECT * FROM custom_skills ORDER BY name").fetchall()]
+    return rows if include_secrets else [_redact_skill(r) for r in rows]
+
+
+def get_custom_skill(skill_id: int, include_secrets: bool = True) -> dict | None:
+    with _conn() as c:
+        row = c.execute("SELECT * FROM custom_skills WHERE id = ?", (skill_id,)).fetchone()
+    if row is None:
+        return None
+    return dict(row) if include_secrets else _redact_skill(dict(row))
+
+
+def delete_custom_skill(skill_id: int) -> None:
+    with _conn() as c:
+        c.execute("DELETE FROM agent_skill_links WHERE skill_id = ?", (skill_id,))
+        c.execute("DELETE FROM custom_skills WHERE id = ?", (skill_id,))
+
+
+def create_custom_agent(agent_id: str, name: str, description: str, instructions: str) -> None:
+    if agent_id in BUILT_IN_AGENT_IDS:
+        raise ValueError(f"'{agent_id}' is a built-in agent id and can't be reused")
+    with _conn() as c:
+        c.execute(
+            "INSERT INTO custom_agents (id, name, description, instructions, created_at) VALUES (?, ?, ?, ?, ?)",
+            (agent_id, name, description, instructions, datetime.now().isoformat()),
+        )
+
+
+def list_custom_agents() -> list[dict]:
+    with _conn() as c:
+        rows = c.execute("SELECT * FROM custom_agents ORDER BY name").fetchall()
+    return [dict(r) for r in rows]
+
+
+def get_custom_agent(agent_id: str) -> dict | None:
+    with _conn() as c:
+        row = c.execute("SELECT * FROM custom_agents WHERE id = ?", (agent_id,)).fetchone()
+    return dict(row) if row else None
+
+
+def delete_custom_agent(agent_id: str) -> None:
+    with _conn() as c:
+        c.execute("DELETE FROM agent_skill_links WHERE agent_id = ?", (agent_id,))
+        c.execute("DELETE FROM agent_handoff_links WHERE from_agent_id = ? OR to_agent_id = ?", (agent_id, agent_id))
+        c.execute("DELETE FROM custom_agents WHERE id = ?", (agent_id,))
+
+
+def link_skill(agent_id: str, skill_id: int) -> None:
+    with _conn() as c:
+        c.execute(
+            "INSERT OR IGNORE INTO agent_skill_links (agent_id, skill_id) VALUES (?, ?)", (agent_id, skill_id)
+        )
+
+
+def unlink_skill(agent_id: str, skill_id: int) -> None:
+    with _conn() as c:
+        c.execute("DELETE FROM agent_skill_links WHERE agent_id = ? AND skill_id = ?", (agent_id, skill_id))
+
+
+def list_skills_for_agent(agent_id: str, include_secrets: bool = False) -> list[dict]:
+    with _conn() as c:
+        rows = c.execute(
+            "SELECT s.* FROM custom_skills s JOIN agent_skill_links l ON l.skill_id = s.id "
+            "WHERE l.agent_id = ? ORDER BY s.name",
+            (agent_id,),
+        ).fetchall()
+    rows = [dict(r) for r in rows]
+    return rows if include_secrets else [_redact_skill(r) for r in rows]
+
+
+def list_all_skill_links() -> dict[str, list[int]]:
+    """agent_id -> [skill_id, ...], for building the merged Agent Studio view in one query."""
+    with _conn() as c:
+        rows = c.execute("SELECT agent_id, skill_id FROM agent_skill_links").fetchall()
+    out: dict[str, list[int]] = {}
+    for r in rows:
+        out.setdefault(r["agent_id"], []).append(r["skill_id"])
+    return out
+
+
+def link_handoff(from_agent_id: str, to_agent_id: str, condition: str) -> None:
+    with _conn() as c:
+        c.execute(
+            "INSERT OR REPLACE INTO agent_handoff_links (from_agent_id, to_agent_id, condition, created_at) "
+            "VALUES (?, ?, ?, ?)",
+            (from_agent_id, to_agent_id, condition, datetime.now().isoformat()),
+        )
+
+
+def unlink_handoff(from_agent_id: str, to_agent_id: str) -> None:
+    with _conn() as c:
+        c.execute(
+            "DELETE FROM agent_handoff_links WHERE from_agent_id = ? AND to_agent_id = ?",
+            (from_agent_id, to_agent_id),
+        )
+
+
+def list_handoffs_from_agent(agent_id: str) -> list[dict]:
+    with _conn() as c:
+        rows = c.execute(
+            "SELECT to_agent_id, condition FROM agent_handoff_links WHERE from_agent_id = ?", (agent_id,)
+        ).fetchall()
+    return [dict(r) for r in rows]
+
+
+def list_all_handoff_links() -> list[dict]:
+    with _conn() as c:
+        rows = c.execute("SELECT from_agent_id, to_agent_id, condition FROM agent_handoff_links").fetchall()
+    return [dict(r) for r in rows]

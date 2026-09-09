@@ -35,6 +35,25 @@ export const api = {
     }),
   getMetrics: () => req("/api/metrics"),
   getAgentCatalog: () => req("/api/agent-catalog"),
+  listCustomSkills: () => req("/api/custom-skills"),
+  createCustomSkill: (skill) => req("/api/custom-skills", { method: "POST", body: JSON.stringify(skill) }),
+  deleteCustomSkill: (id) => req(`/api/custom-skills/${id}`, { method: "DELETE" }),
+  listCustomAgents: () => req("/api/custom-agents"),
+  createCustomAgent: (agent) => req("/api/custom-agents", { method: "POST", body: JSON.stringify(agent) }),
+  deleteCustomAgent: (id) => req(`/api/custom-agents/${encodeURIComponent(id)}`, { method: "DELETE" }),
+  linkSkill: (agentId, skillId) =>
+    req("/api/agent-skill-links", { method: "POST", body: JSON.stringify({ agent_id: agentId, skill_id: skillId }) }),
+  unlinkSkill: (agentId, skillId) =>
+    req(`/api/agent-skill-links/${encodeURIComponent(agentId)}/${skillId}`, { method: "DELETE" }),
+  linkHandoff: (fromAgentId, toAgentId, condition) =>
+    req("/api/agent-handoff-links", {
+      method: "POST",
+      body: JSON.stringify({ from_agent_id: fromAgentId, to_agent_id: toAgentId, condition }),
+    }),
+  unlinkHandoff: (fromAgentId, toAgentId) =>
+    req(`/api/agent-handoff-links/${encodeURIComponent(fromAgentId)}/${encodeURIComponent(toAgentId)}`, {
+      method: "DELETE",
+    }),
   listProviders: () => req("/api/providers"),
   createProvider: (provider) => req("/api/providers", { method: "POST", body: JSON.stringify(provider) }),
   updateProvider: (id, fields) =>
