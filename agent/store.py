@@ -101,8 +101,27 @@ CREATE TABLE IF NOT EXISTS providers (
     credential TEXT NOT NULL,
     specialization TEXT,
     email TEXT,
+    mobile_phone TEXT,
     google_refresh_token TEXT,
     calendar_connected_at TEXT
+);
+
+-- A booking the agent found an open slot for but isn't allowed to confirm on its own (the
+-- appointment type's agent_may_book is off) — the provider approves or declines by replying to a
+-- text with this request's short_code, since juggling multiple pending texts to the same provider
+-- needs some way to say which one a reply is about.
+CREATE TABLE IF NOT EXISTS pending_appointment_requests (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    short_code TEXT NOT NULL UNIQUE,
+    conversation_id TEXT NOT NULL REFERENCES conversations(id),
+    patient_id INTEGER NOT NULL REFERENCES patients(id),
+    provider_id INTEGER NOT NULL REFERENCES providers(id),
+    appt_type_code TEXT NOT NULL REFERENCES appointment_types(code),
+    slot_id TEXT NOT NULL,
+    note TEXT,
+    status TEXT NOT NULL DEFAULT 'pending',
+    created_at TEXT NOT NULL,
+    resolved_at TEXT
 );
 
 CREATE TABLE IF NOT EXISTS appointment_types (
@@ -261,6 +280,8 @@ def _migrate(c: sqlite3.Connection) -> None:
     existing_cols = {row["name"] for row in c.execute("PRAGMA table_info(providers)")}
     if "specialization" not in existing_cols:
         c.execute("ALTER TABLE providers ADD COLUMN specialization TEXT")
+    if "mobile_phone" not in existing_cols:
+        c.execute("ALTER TABLE providers ADD COLUMN mobile_phone TEXT")
 
     appt_cols = {row["name"] for row in c.execute("PRAGMA table_info(appointments)")}
     if "created_at" not in appt_cols:
@@ -510,9 +531,24 @@ def _parse_slot(slot_id: str, duration_minutes: int) -> tuple[int, datetime, dat
     return int(provider_id_s), start_at, end_at
 
 
-def book_appointment(patient_id: int, slot_id: str, appt_type_code: str, note: str = "") -> dict:
+def parse_slot_id(slot_id: str, appt_type_code: str) -> tuple[int, datetime, datetime]:
+    """Public wrapper around the same slot_id parsing book_appointment uses internally — for a
+    caller (the provider-approval SMS flow) that needs to know the provider/time a slot_id refers
+    to before an appointment record actually exists."""
     appt_type = get_appointment_type(appt_type_code)
-    if appt_type is None or not appt_type["agent_may_book"]:
+    if appt_type is None:
+        raise ValueError(f"unknown appointment type {appt_type_code}")
+    return _parse_slot(slot_id, appt_type["minutes"])
+
+
+def book_appointment(
+    patient_id: int, slot_id: str, appt_type_code: str, note: str = "", *, bypass_agent_gate: bool = False
+) -> dict:
+    """bypass_agent_gate is for the one caller that isn't the agent itself: the SMS webhook, once a
+    provider has personally approved a request for an appointment type the agent can't book on its
+    own. Never pass it from agent tool code — that would defeat the whole point of the gate."""
+    appt_type = get_appointment_type(appt_type_code)
+    if appt_type is None or (not appt_type["agent_may_book"] and not bypass_agent_gate):
         raise ValueError(f"appointment type {appt_type_code} is not bookable by the agent")
     provider_id, start_at, end_at = _parse_slot(slot_id, appt_type["minutes"])
 
@@ -858,11 +894,13 @@ def resolve_provider_name(name: str) -> dict | None:
     return candidates[0] if len(candidates) == 1 else None
 
 
-def create_provider(name: str, credential: str, specialization: str = "", email: str = "") -> int:
+def create_provider(
+    name: str, credential: str, specialization: str = "", email: str = "", mobile_phone: str = ""
+) -> int:
     with _conn() as c:
         cur = c.execute(
-            "INSERT INTO providers (name, credential, specialization, email) VALUES (?, ?, ?, ?)",
-            (name, credential, specialization or None, email or None),
+            "INSERT INTO providers (name, credential, specialization, email, mobile_phone) VALUES (?, ?, ?, ?, ?)",
+            (name, credential, specialization or None, email or None, mobile_phone or None),
         )
         return cur.lastrowid
 
@@ -872,9 +910,15 @@ def update_provider(
     name: str | None = None,
     credential: str | None = None,
     specialization: str | None = None,
+    mobile_phone: str | None = None,
 ) -> None:
     fields, params = [], []
-    for col, val in (("name", name), ("credential", credential), ("specialization", specialization)):
+    for col, val in (
+        ("name", name),
+        ("credential", credential),
+        ("specialization", specialization),
+        ("mobile_phone", mobile_phone),
+    ):
         if val is not None:
             fields.append(f"{col} = ?")
             params.append(val)
@@ -1117,3 +1161,78 @@ def list_all_handoff_links() -> list[dict]:
     with _conn() as c:
         rows = c.execute("SELECT from_agent_id, to_agent_id, condition FROM agent_handoff_links").fetchall()
     return [dict(r) for r in rows]
+
+
+# ─── pending appointment requests (SMS provider approval) ─────────────────────────────────────
+
+PENDING_REQUEST_EXPIRY_HOURS = 24
+
+
+def _generate_short_code(c: sqlite3.Connection) -> str:
+    """A short numeric code a provider includes in their SMS reply (e.g. "YES 4821") so it's
+    unambiguous which pending request they mean when more than one is outstanding at once."""
+    import random
+
+    for _ in range(20):
+        code = str(random.randint(1000, 9999))
+        if c.execute("SELECT 1 FROM pending_appointment_requests WHERE short_code = ?", (code,)).fetchone() is None:
+            return code
+    raise RuntimeError("could not generate a unique short_code after 20 attempts")
+
+
+def create_pending_request(
+    conversation_id: str, patient_id: int, provider_id: int, appt_type_code: str, slot_id: str, note: str = ""
+) -> dict:
+    with _conn() as c:
+        short_code = _generate_short_code(c)
+        cur = c.execute(
+            "INSERT INTO pending_appointment_requests "
+            "(short_code, conversation_id, patient_id, provider_id, appt_type_code, slot_id, note, status, created_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', ?)",
+            (short_code, conversation_id, patient_id, provider_id, appt_type_code, slot_id, note, datetime.now().isoformat()),
+        )
+        return {"id": cur.lastrowid, "short_code": short_code}
+
+
+def _row_to_pending(row: sqlite3.Row) -> dict:
+    d = dict(row)
+    if d["status"] == "pending":
+        created = datetime.fromisoformat(d["created_at"])
+        if datetime.now() - created > timedelta(hours=PENDING_REQUEST_EXPIRY_HOURS):
+            d["status"] = "expired"
+    return d
+
+
+def get_pending_request_by_code(short_code: str) -> dict | None:
+    with _conn() as c:
+        row = c.execute(
+            "SELECT * FROM pending_appointment_requests WHERE short_code = ?", (short_code,)
+        ).fetchone()
+    return _row_to_pending(row) if row else None
+
+
+def get_pending_request(request_id: int) -> dict | None:
+    with _conn() as c:
+        row = c.execute("SELECT * FROM pending_appointment_requests WHERE id = ?", (request_id,)).fetchone()
+    return _row_to_pending(row) if row else None
+
+
+def resolve_pending_request(request_id: int, status: str) -> None:
+    with _conn() as c:
+        c.execute(
+            "UPDATE pending_appointment_requests SET status = ?, resolved_at = ? WHERE id = ?",
+            (status, datetime.now().isoformat(), request_id),
+        )
+
+
+def list_pending_requests_for_provider(provider_id: int, limit: int = 15) -> list[dict]:
+    with _conn() as c:
+        rows = c.execute(
+            "SELECT r.*, t.name AS appt_type_name, p.first_name, p.last_name "
+            "FROM pending_appointment_requests r "
+            "JOIN appointment_types t ON t.code = r.appt_type_code "
+            "JOIN patients p ON p.id = r.patient_id "
+            "WHERE r.provider_id = ? ORDER BY r.created_at DESC LIMIT ?",
+            (provider_id, limit),
+        ).fetchall()
+    return [_row_to_pending(r) for r in rows]

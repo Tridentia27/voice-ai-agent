@@ -1,5 +1,6 @@
 import base64
 import os
+import re
 import sqlite3
 import sys
 import uuid
@@ -16,12 +17,13 @@ from pydantic import BaseModel
 
 load_dotenv()
 
-# store.py and gcal.py are pure stdlib (sqlite3/json/dataclasses/urllib) so they import fine
-# across the agent's Python 3.12 venv and this server's Python 3.9 venv — one schema, one set of
-# queries, no duplicated database code between the two processes.
+# store.py, gcal.py and sms.py are pure stdlib (sqlite3/json/dataclasses/urllib) so they import
+# fine across the agent's Python 3.12 venv and this server's Python 3.9 venv — one schema, one set
+# of queries, no duplicated database code between the two processes.
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "agent"))
 import agent_catalog  # noqa: E402
 import gcal  # noqa: E402
+import sms  # noqa: E402
 import store  # noqa: E402
 
 store.init_db()
@@ -303,11 +305,12 @@ class ProviderCreate(BaseModel):
     credential: str  # "DDS" or "RDH" — must match an appointment_types.provider_class to be bookable
     specialization: str = ""
     email: str = ""
+    mobile_phone: str = ""
 
 
 @app.post("/api/providers")
 def api_create_provider(body: ProviderCreate):
-    provider_id = store.create_provider(body.name, body.credential, body.specialization, body.email)
+    provider_id = store.create_provider(body.name, body.credential, body.specialization, body.email, body.mobile_phone)
     return store.get_provider(provider_id)
 
 
@@ -315,17 +318,25 @@ class ProviderUpdate(BaseModel):
     name: Optional[str] = None
     credential: Optional[str] = None
     specialization: Optional[str] = None
+    mobile_phone: Optional[str] = None
 
 
 @app.put("/api/providers/{provider_id}")
 def api_update_provider(provider_id: int, body: ProviderUpdate):
-    store.update_provider(provider_id, body.name, body.credential, body.specialization)
+    store.update_provider(provider_id, body.name, body.credential, body.specialization, body.mobile_phone)
     return store.get_provider(provider_id)
 
 
 @app.delete("/api/providers/{provider_id}")
 def api_delete_provider(provider_id: int):
-    store.delete_provider(provider_id)
+    try:
+        store.delete_provider(provider_id)
+    except sqlite3.IntegrityError:
+        raise HTTPException(
+            status_code=409,
+            detail="This provider has appointments, blocks, or pending SMS requests on file and can't be "
+            "deleted. Cancel/resolve those first.",
+        )
     return {"ok": True}
 
 
@@ -394,6 +405,117 @@ def api_create_provider_block(provider_id: int, body: ProviderBlockCreate):
 def api_delete_provider_block(provider_id: int, block_id: int):
     store.delete_provider_block(block_id)
     return {"ok": True}
+
+
+@app.get("/api/providers/{provider_id}/pending-requests")
+def api_list_pending_requests(provider_id: int):
+    return store.list_pending_requests_for_provider(provider_id)
+
+
+def _fmt_when(iso: str) -> str:
+    from datetime import datetime as _dt
+
+    return _dt.fromisoformat(iso).strftime("%a %b %-d at %-I:%M %p")
+
+
+def _safe_sms(to: str, body: str) -> None:
+    """A reply text failing to send should never turn an already-successful booking/decline into
+    a 500 for Twilio's webhook — same "notification failure is never fatal" rule as the Google
+    Calendar add and the agent's own patient-confirmation text."""
+    try:
+        sms.send_sms(to, body)
+    except sms.SmsSendError:
+        pass
+
+
+_SMS_REPLY_RE = re.compile(r"^\s*(yes|no)\s+(\d{3,6})\s*$", re.IGNORECASE)
+
+
+def _twiml_empty() -> PlainTextResponse:
+    return PlainTextResponse("<Response></Response>", media_type="application/xml")
+
+
+@app.post("/webhooks/twilio/sms")
+async def twilio_sms_webhook(request: Request):
+    """A provider's reply to an SMS appointment-approval request (see book_appointment's
+    _request_provider_approval in dental_agent.py). Arrives here rather than through the agent
+    because the provider isn't on a LiveKit call — this is a plain HTTP callback from Twilio."""
+    form = await request.form()
+    body = (form.get("Body") or "").strip()
+    from_number = form.get("From") or ""
+
+    match = _SMS_REPLY_RE.match(body)
+    if not match:
+        return _twiml_empty()
+    decision, short_code = match.group(1).upper(), match.group(2)
+
+    pending = store.get_pending_request_by_code(short_code)
+    if pending is None:
+        return _twiml_empty()
+
+    provider = store.get_provider(pending["provider_id"])
+    if not provider or provider.get("mobile_phone") != from_number:
+        # Not from the number this request was actually sent to — ignore rather than let anyone
+        # who learns a short_code confirm someone else's appointment.
+        return _twiml_empty()
+
+    if pending["status"] != "pending":
+        _safe_sms(from_number, f"Request {short_code} is no longer pending — no action taken.")
+        return _twiml_empty()
+
+    patient = store.get_patient(pending["patient_id"])
+    patient_name = f"{patient['first_name']} {patient['last_name']}" if patient else "the patient"
+    patient_mobile = patient.get("mobile_phone") if patient else None
+
+    if decision == "NO":
+        store.resolve_pending_request(pending["id"], "declined")
+        store.flag_needs_human(pending["conversation_id"])
+        _safe_sms(from_number, f"Got it — request {short_code} declined.")
+        if patient_mobile:
+            _safe_sms(
+                patient_mobile,
+                "We weren't able to confirm that appointment time — someone from the practice will call "
+                "you to find another slot.",
+            )
+        return _twiml_empty()
+
+    try:
+        result = store.book_appointment(
+            pending["patient_id"],
+            pending["slot_id"],
+            pending["appt_type_code"],
+            pending.get("note") or "",
+            bypass_agent_gate=True,
+        )
+    except store.SlotTaken:
+        store.resolve_pending_request(pending["id"], "slot_taken")
+        store.flag_needs_human(pending["conversation_id"])
+        _safe_sms(from_number, f"That slot's been taken since we asked — please call the practice about {patient_name}.")
+        if patient_mobile:
+            _safe_sms(
+                patient_mobile,
+                "That time is no longer available — someone from the practice will call you to find another slot.",
+            )
+        return _twiml_empty()
+
+    store.resolve_pending_request(pending["id"], "confirmed")
+    if provider.get("google_refresh_token"):
+        try:
+            gcal.create_event(
+                refresh_token=provider["google_refresh_token"],
+                summary=f"{result['appt_type_name']} — {patient_name}",
+                description=f"Booked via SquawkVoice Dental (provider-approved). Appointment #{result['appointment_id']}.",
+                location="Meridian Dental Brookline",
+                start_iso=result["start_at"],
+                end_iso=result["end_at"],
+            )
+        except Exception:
+            pass  # best-effort, same as the agent's own calendar-add path never blocks the booking
+    when = _fmt_when(result["start_at"])
+    _safe_sms(from_number, f"Booked — {patient_name}, {result['appt_type_name']}, {when}.")
+    if patient_mobile:
+        _safe_sms(patient_mobile, f"Your {result['appt_type_name']} appointment with {result['provider_name']} is confirmed for {when}.")
+    return _twiml_empty()
 
 
 # ─── mock external API (for testing Agent Studio's webhook custom skills) ─────────────────────

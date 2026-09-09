@@ -167,9 +167,52 @@ function AvailabilityBlocks({ providerId }) {
   );
 }
 
+const PENDING_STATUS_TONE = {
+  pending: "warn",
+  confirmed: "good",
+  declined: "bad",
+  slot_taken: "bad",
+  expired: "muted",
+};
+
+function PendingApprovals({ providerId }) {
+  const [requests, setRequests] = useState(null);
+
+  useEffect(() => {
+    api.listPendingRequests(providerId).then(setRequests);
+  }, [providerId]);
+
+  if (requests === null) return <div className="text-xs" style={{ color: C.muted }}>Loading…</div>;
+  if (requests.length === 0)
+    return (
+      <div className="text-xs italic" style={{ color: C.muted }}>
+        No SMS approval requests yet — these appear for appointment types this provider must
+        personally confirm (see Booking rules).
+      </div>
+    );
+
+  return (
+    <div className="space-y-1.5">
+      {requests.map((r) => (
+        <div key={r.id} className="flex flex-wrap items-center gap-x-2 text-xs">
+          <span className="font-medium" style={{ color: C.ink }}>
+            {r.first_name} {r.last_name}
+          </span>
+          <span style={{ color: C.muted }}>· {r.appt_type_name}</span>
+          <span style={{ color: C.muted }}>· {fmtSlot(r.slot_id.split("|")[1])}</span>
+          <Pill tone={PENDING_STATUS_TONE[r.status] || "neutral"}>{r.status}</Pill>
+          <span className="ml-auto font-mono" style={{ color: C.muted }}>
+            code {r.short_code}
+          </span>
+        </div>
+      ))}
+    </div>
+  );
+}
+
 function ProviderDetails({ providerId }) {
   return (
-    <div className="grid gap-4 sm:grid-cols-2 mt-3 pt-3" style={{ borderTop: `1px dashed ${C.line}` }}>
+    <div className="grid gap-4 sm:grid-cols-3 mt-3 pt-3" style={{ borderTop: `1px dashed ${C.line}` }}>
       <div>
         <div className="text-xs font-semibold uppercase tracking-wide mb-2" style={{ color: C.muted }}>
           Recent bookings
@@ -182,6 +225,12 @@ function ProviderDetails({ providerId }) {
         </div>
         <AvailabilityBlocks providerId={providerId} />
       </div>
+      <div>
+        <div className="text-xs font-semibold uppercase tracking-wide mb-2" style={{ color: C.muted }}>
+          SMS approval requests
+        </div>
+        <PendingApprovals providerId={providerId} />
+      </div>
     </div>
   );
 }
@@ -192,15 +241,23 @@ function AddProviderForm({ onAdded }) {
   const [credential, setCredential] = useState("DDS");
   const [specialization, setSpecialization] = useState("");
   const [email, setEmail] = useState("");
+  const [mobilePhone, setMobilePhone] = useState("");
   const [saving, setSaving] = useState(false);
 
   const submit = async () => {
     if (!name.trim()) return;
     setSaving(true);
-    await api.createProvider({ name: name.trim(), credential, specialization: specialization.trim(), email: email.trim() });
+    await api.createProvider({
+      name: name.trim(),
+      credential,
+      specialization: specialization.trim(),
+      email: email.trim(),
+      mobile_phone: mobilePhone.trim(),
+    });
     setName("");
     setSpecialization("");
     setEmail("");
+    setMobilePhone("");
     setSaving(false);
     setOpen(false);
     onAdded();
@@ -253,6 +310,14 @@ function AddProviderForm({ onAdded }) {
           className="text-sm px-3 py-2 rounded-lg flex-1 min-w-[160px]"
           style={{ border: `1px solid ${C.line}` }}
         />
+        <input
+          type="tel"
+          placeholder="Mobile phone, e.g. +15551234567"
+          value={mobilePhone}
+          onChange={(e) => setMobilePhone(e.target.value)}
+          className="text-sm px-3 py-2 rounded-lg flex-1 min-w-[160px]"
+          style={{ border: `1px solid ${C.line}` }}
+        />
       </div>
       <div className="flex gap-2">
         <Btn small primary onClick={submit} disabled={!name.trim() || saving}>
@@ -276,7 +341,19 @@ export default function Providers() {
   const load = () => {
     api.listProviders().then((rows) => {
       setProviders(rows);
-      setDrafts(Object.fromEntries(rows.map((r) => [r.id, { name: r.name, specialization: r.specialization || "", email: r.email || "" }])));
+      setDrafts(
+        Object.fromEntries(
+          rows.map((r) => [
+            r.id,
+            {
+              name: r.name,
+              specialization: r.specialization || "",
+              email: r.email || "",
+              mobile_phone: r.mobile_phone || "",
+            },
+          ])
+        )
+      );
     });
     api.listAppointmentTypes().then(setApptTypes);
   };
@@ -303,12 +380,18 @@ export default function Providers() {
 
   const isDirty = (p) => {
     const d = drafts[p.id];
-    return d && (d.name !== p.name || d.specialization !== (p.specialization || "") || d.email !== (p.email || ""));
+    return (
+      d &&
+      (d.name !== p.name ||
+        d.specialization !== (p.specialization || "") ||
+        d.email !== (p.email || "") ||
+        d.mobile_phone !== (p.mobile_phone || ""))
+    );
   };
 
   const save = async (p) => {
     const d = drafts[p.id];
-    await api.updateProvider(p.id, { name: d.name, specialization: d.specialization });
+    await api.updateProvider(p.id, { name: d.name, specialization: d.specialization, mobile_phone: d.mobile_phone });
     if (d.email !== (p.email || "")) await api.setProviderEmail(p.id, d.email);
     await load();
   };
@@ -341,6 +424,9 @@ export default function Providers() {
         callers to the right specialist during a call. A provider's credential (DDS/RDH) also
         determines which appointment types they're eligible for at all — see "Books" below each
         provider — an open calendar doesn't help if no appointment type requires their credential.
+        For appointment types marked "not agent-bookable" in Booking rules, the agent texts the
+        provider's mobile number for approval instead of booking directly — add a mobile phone
+        below so those requests have somewhere to go.
       </Callout>
       {banner && (
         <div
@@ -358,7 +444,7 @@ export default function Providers() {
         <AddProviderForm onAdded={load} />
         <div>
           {providers.map((p) => {
-            const d = drafts[p.id] || { name: "", specialization: "", email: "" };
+            const d = drafts[p.id] || { name: "", specialization: "", email: "", mobile_phone: "" };
             const bookable = bookableFor(p);
             return (
               <div key={p.id} className="px-5 py-4" style={{ borderTop: `1px solid ${C.line}` }}>
@@ -388,6 +474,15 @@ export default function Providers() {
                   onChange={(e) => setDrafts((s) => ({ ...s, [p.id]: { ...s[p.id], email: e.target.value } }))}
                   className="text-sm px-3 py-2 rounded-lg flex-1 min-w-[180px]"
                   style={{ border: `1px solid ${C.line}` }}
+                />
+                <input
+                  type="tel"
+                  placeholder="+15551234567"
+                  value={d.mobile_phone}
+                  onChange={(e) => setDrafts((s) => ({ ...s, [p.id]: { ...s[p.id], mobile_phone: e.target.value } }))}
+                  className="text-sm px-3 py-2 rounded-lg"
+                  style={{ border: `1px solid ${C.line}`, width: 150 }}
+                  title="Mobile phone — where SMS appointment approval requests are sent"
                 />
                 <Btn small onClick={() => save(p)} disabled={!isDirty(p)}>
                   Save

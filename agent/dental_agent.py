@@ -21,6 +21,7 @@ from livekit.agents.llm import ToolError
 
 import custom_skills
 import gcal
+import sms
 import store
 import triage
 
@@ -375,16 +376,19 @@ class SchedulerAgent(Agent):
     async def get_availability(
         self,
         context: RunContext,
-        appointment_type: Literal["D0150", "D0140", "D1110", "D1120"],
+        appointment_type: str,
         earliest_date: str,
         latest_date: str,
         time_of_day: str = "any",
         provider_name: str = "",
     ) -> str:
-        """Find open appointment slots for a bookable appointment type. Returns up to 4 slots — offer
-        the caller two at a time. D0150 = new-patient comprehensive exam, D0140 = limited/urgent
-        exam, D1110 = adult cleaning, D1120 = child cleaning. If the caller needs a specific
-        specialist, call list_providers first and pass their name here.
+        """Find open appointment slots for an appointment type. Returns up to 4 slots — offer the
+        caller two at a time. D0150 = new-patient comprehensive exam, D0140 = limited/urgent exam,
+        D1110 = adult cleaning, D1120 = child cleaning, D4341 = scaling & root planing, D2740 =
+        crown, D7140 = extraction. Call list_providers to see who handles what. Some of these
+        (crowns, extractions, scaling) need the assigned provider's personal confirmation before
+        they're actually booked — book_appointment handles that automatically, just call it the
+        same way.
 
         Args:
             appointment_type: The appointment type code to search for.
@@ -403,6 +407,10 @@ class SchedulerAgent(Agent):
             "time_of_day": time_of_day,
             "provider_name": provider_name,
         }
+        appt_type = store.get_appointment_type(appointment_type)
+        if appt_type is None:
+            _record(self.shared, "get_availability", args, "error", "unknown appointment_type")
+            raise ToolError(f"'{appointment_type}' isn't a real appointment type code. Check it and try again.")
         earliest = date.fromisoformat(earliest_date)
         latest = date.fromisoformat(latest_date)
         if earliest > latest:
@@ -430,8 +438,7 @@ class SchedulerAgent(Agent):
                     f"{names}. Confirm the correct name with the caller (ask them to spell it if unsure) "
                     "and try again — don't tell the caller there's no availability."
                 )
-            appt_type = store.get_appointment_type(appointment_type)
-            if appt_type and resolved["credential"] != appt_type["provider_class"]:
+            if resolved["credential"] != appt_type["provider_class"]:
                 _record(
                     self.shared,
                     "get_availability",
@@ -457,12 +464,14 @@ class SchedulerAgent(Agent):
         self,
         context: RunContext,
         slot_id: str,
-        appointment_type: Literal["D0150", "D0140", "D1110", "D1120"],
+        appointment_type: str,
         note: str = "",
     ) -> str:
-        """Book the appointment for the current patient. Re-verifies the slot is still open — if it
-        comes back taken, apologise and offer the next slot. Requires a patient to already be looked
-        up or created this call.
+        """Book the appointment for the current patient — or, for appointment types that need the
+        provider's personal sign-off first (crowns, extractions, scaling & root planing), text the
+        assigned provider for approval instead of booking immediately. Call this the same way
+        either way; it handles the difference internally. Re-verifies the slot is still open.
+        Requires a patient to already be looked up or created this call.
 
         Args:
             slot_id: The exact slot_id string returned by get_availability.
@@ -471,6 +480,13 @@ class SchedulerAgent(Agent):
         """
         if self.shared.matched_patient_id is None:
             raise ToolError("No patient is identified yet. Call lookup_patient or create_patient first.")
+        appt_type = store.get_appointment_type(appointment_type)
+        if appt_type is None:
+            raise ToolError(f"'{appointment_type}' isn't a real appointment type code. Check it and try again.")
+
+        if not appt_type["agent_may_book"]:
+            return self._request_provider_approval(slot_id, appointment_type, appt_type, note)
+
         try:
             result = store.book_appointment(self.shared.matched_patient_id, slot_id, appointment_type, note)
         except store.SlotTaken:
@@ -485,11 +501,72 @@ class SchedulerAgent(Agent):
             f"{result['provider_name']} at {result['start_at']}",
         )
         self._add_to_provider_calendar(result)
+        self._notify_patient_booked(result)
         return (
             f"Booked. Appointment #{result['appointment_id']} with {result['provider_name']} at "
             f"{_fmt_dt(datetime.fromisoformat(result['start_at']))}. A confirmation text will be sent "
             "if a mobile number is on file."
         )
+
+    def _request_provider_approval(self, slot_id: str, appointment_type: str, appt_type, note: str) -> str:
+        """For appointment types the agent can't book on its own: text the assigned provider a
+        short approval request, and leave the actual booking to their reply (handled by the
+        server's Twilio webhook, since that arrives outside any live call)."""
+        provider_id, start_at, _ = store.parse_slot_id(slot_id, appointment_type)
+        provider = store.get_provider(provider_id)
+        if not provider:
+            raise ToolError("That provider no longer exists. Call list_providers and get_availability again.")
+        if not provider.get("mobile_phone"):
+            _record(
+                self.shared, "book_appointment", {"slot_id": slot_id}, "error",
+                f"{provider['name']} has no mobile_phone on file",
+            )
+            raise ToolError(
+                f"{provider['name']} doesn't have a mobile number on file for SMS approval, so this can't "
+                "be requested automatically. Offer the caller a callback instead."
+            )
+        patient = store.get_patient(self.shared.matched_patient_id)
+        patient_name = f"{patient['first_name']} {patient['last_name']}" if patient else "A patient"
+        pending = store.create_pending_request(
+            self.shared.conversation_id, self.shared.matched_patient_id, provider_id, appointment_type, slot_id, note
+        )
+        when = _fmt_dt(start_at)
+        try:
+            sms.send_sms(
+                provider["mobile_phone"],
+                f"SquawkVoice: {patient_name} wants a {appt_type['name']}, {when}. "
+                f"Reply YES {pending['short_code']} to confirm, NO {pending['short_code']} to decline.",
+            )
+        except sms.SmsSendError as e:
+            _record(self.shared, "book_appointment", {"slot_id": slot_id}, "error", f"SMS to provider failed: {e}")
+            raise ToolError("Couldn't text the provider for approval right now. Offer the caller a callback instead.")
+        _record(
+            self.shared,
+            "book_appointment",
+            {"slot_id": slot_id, "appointment_type": appointment_type},
+            "ok",
+            f"Texted {provider['name']} for approval (code {pending['short_code']}) — {when}",
+        )
+        return (
+            f"This needs {provider['name']}'s personal confirmation before it's booked — I've just texted "
+            "them about it. Let the caller know we'll follow up directly (by text, if they gave a mobile "
+            "number) once it's confirmed, usually the same day."
+        )
+
+    def _notify_patient_booked(self, booking: dict) -> None:
+        """Best-effort text to the patient confirming an instant booking — never lets a texting
+        failure break the booking itself."""
+        patient = store.get_patient(self.shared.matched_patient_id)
+        if not patient or not patient.get("mobile_phone"):
+            return
+        when = _fmt_dt(datetime.fromisoformat(booking["start_at"]))
+        try:
+            sms.send_sms(
+                patient["mobile_phone"],
+                f"Your {booking['appt_type_name']} appointment with {booking['provider_name']} is confirmed for {when}.",
+            )
+        except sms.SmsSendError as e:
+            _record(self.shared, "book_appointment", {}, "error", f"Patient confirmation SMS failed: {e}")
 
     def _add_to_provider_calendar(self, booking: dict) -> None:
         """Best-effort: if the assigned provider has connected a Google Calendar, add the
