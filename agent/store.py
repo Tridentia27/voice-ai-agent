@@ -760,6 +760,24 @@ def get_provider(provider_id: int) -> dict | None:
     return dict(row) if row else None
 
 
+def resolve_provider_name(name: str) -> dict | None:
+    """Best-effort match of a caller-given provider name against the roster: exact
+    (case-insensitive) match first, then a substring match either direction (so "Kayla" matches
+    "Kayla R.", "Dr. Quack" matches "Quack"). Returns None rather than guessing when nothing
+    reasonably unique matches — get_availability turns that into a clear error instead of
+    silently searching a made-up provider and reporting a false "no availability"."""
+    key = name.strip().lower()
+    if not key:
+        return None
+    with _conn() as c:
+        providers = [dict(r) for r in c.execute("SELECT * FROM providers").fetchall()]
+    for p in providers:
+        if p["name"].strip().lower() == key:
+            return p
+    candidates = [p for p in providers if key in p["name"].lower() or p["name"].lower() in key]
+    return candidates[0] if len(candidates) == 1 else None
+
+
 def create_provider(name: str, credential: str, specialization: str = "", email: str = "") -> int:
     with _conn() as c:
         cur = c.execute(

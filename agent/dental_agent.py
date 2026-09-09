@@ -381,6 +381,36 @@ class SchedulerAgent(Agent):
                 f"earliest_date ({earliest_date}) is after latest_date ({latest_date}) — that's an "
                 "invalid range, not an empty calendar. Recompute both dates relative to today and try again."
             )
+        if provider_name:
+            # An unresolved or misheard provider_name (e.g. STT mishearing "Quack" as "Kwak")
+            # otherwise matches zero providers and silently returns zero slots — reading as "fully
+            # booked" when the real problem is the name. Resolve it to the roster's canonical name
+            # first so a near-miss still works, and fail loud with the real roster otherwise.
+            resolved = store.resolve_provider_name(provider_name)
+            if resolved is None:
+                roster = store.list_providers()
+                names = ", ".join(f"{p['name']} ({p['credential']})" for p in roster) or "no providers on file"
+                _record(self.shared, "get_availability", args, "error", f"no provider matched '{provider_name}'")
+                raise ToolError(
+                    f"No provider on file matches \"{provider_name}\". The practice's providers are: "
+                    f"{names}. Confirm the correct name with the caller (ask them to spell it if unsure) "
+                    "and try again — don't tell the caller there's no availability."
+                )
+            appt_type = store.get_appointment_type(appointment_type)
+            if appt_type and resolved["credential"] != appt_type["provider_class"]:
+                _record(
+                    self.shared,
+                    "get_availability",
+                    args,
+                    "error",
+                    f"{resolved['name']} is {resolved['credential']}, appointment needs {appt_type['provider_class']}",
+                )
+                raise ToolError(
+                    f"{resolved['name']} is a {resolved['credential']} and doesn't handle this appointment "
+                    f"type — it requires a {appt_type['provider_class']}. Call list_providers or ask the "
+                    "caller if a different provider works, rather than saying there's no availability."
+                )
+            provider_name = resolved["name"]
         slots = store.compute_slots(appointment_type, earliest, latest, normalized_tod, provider_name=provider_name)
         _record(self.shared, "get_availability", args, "ok", f"{len(slots)} slots found")
         if not slots:
