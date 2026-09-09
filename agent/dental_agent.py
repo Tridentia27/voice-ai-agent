@@ -11,6 +11,7 @@ EmergencyTransferAgent — reached only via a deterministic handoff when triage 
 
 from __future__ import annotations
 
+import re
 from datetime import date, datetime
 from typing import Literal, Optional
 
@@ -113,10 +114,20 @@ def _do_get_fee_range(shared: SharedState, procedure: str) -> str:
     return f"Typically between ${rng[0]} and ${rng[1]}. Always offer a treatment coordinator callback for an exact figure."
 
 
+_PLAUSIBLE_SPECIALIZATION = re.compile(r"^[a-z][a-z '\-]*$")
+
+
 def _do_list_providers(shared: SharedState, specialization: str) -> str:
     providers = store.list_providers()
-    if specialization:
-        key = specialization.strip().lower()
+    key = specialization.strip().lower()
+    # Defensive: observed in production, the model has twice hallucinated a leaked formatting
+    # token (e.g. "</antml_parameter>\n") into this optional argument instead of leaving it blank
+    # — anything that doesn't look like a plausible specialization word is treated as no filter
+    # rather than being matched literally, which would silently zero out the whole roster and get
+    # misread as "no such provider."
+    if key and not _PLAUSIBLE_SPECIALIZATION.match(key):
+        key = ""
+    if key:
         providers = [p for p in providers if p["specialization"] and key in p["specialization"].lower()]
     _record(shared, "list_providers", {"specialization": specialization}, "ok", f"{len(providers)} matched")
     if not providers:
@@ -186,7 +197,10 @@ class FrontDeskAgent(Agent):
     async def list_providers(self, context: RunContext, specialization: str = "") -> str:
         """List the practice's dentists/hygienists and their specialization. Use this if the caller
         asks about a specific kind of specialist (e.g. orthodontics, pediatric dentistry) so you can
-        tell them who handles that, before or instead of booking.
+        tell them who handles that, before or instead of booking. This filters by specialization
+        keyword only — it does not search by a provider's name. If the caller names a specific
+        provider, don't call this to check they exist; hand off to booking and let get_availability
+        (which validates the name against the real roster) handle it.
 
         Args:
             specialization: A specialization keyword to filter by (e.g. "orthodontics"). Leave blank
@@ -329,7 +343,11 @@ class SchedulerAgent(Agent):
     @function_tool()
     async def list_providers(self, context: RunContext, specialization: str = "") -> str:
         """List the practice's dentists/hygienists and their specialization, so you can route the
-        caller to whichever one fits their need before checking availability.
+        caller to whichever one fits their need before checking availability. This filters by
+        specialization keyword only — it does not search by a provider's name. If the caller
+        already named a specific provider, don't call this to check they exist; call
+        get_availability directly with provider_name set — it validates the name against the real
+        roster and tells you if it doesn't match anyone, instead of you guessing here first.
 
         Args:
             specialization: A specialization keyword to filter by (e.g. "orthodontics"). Leave blank
