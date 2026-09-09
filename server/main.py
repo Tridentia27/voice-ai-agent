@@ -1,3 +1,4 @@
+import base64
 import os
 import sqlite3
 import sys
@@ -8,7 +9,7 @@ from typing import Optional
 from dotenv import load_dotenv
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import RedirectResponse
+from fastapi.responses import PlainTextResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from livekit import api
 from pydantic import BaseModel
@@ -393,6 +394,48 @@ def api_create_provider_block(provider_id: int, body: ProviderBlockCreate):
 def api_delete_provider_block(provider_id: int, block_id: int):
     store.delete_provider_block(block_id)
     return {"ok": True}
+
+
+# ─── mock external API (for testing Agent Studio's webhook custom skills) ─────────────────────
+#
+# Stands in for a real third-party system (e.g. a dental lab's order-status API) so a custom
+# webhook skill can be wired up and exercised end-to-end — including the HTTP Basic auth path —
+# without needing an actual external service. Not real practice data.
+
+MOCK_LAB_API_USERNAME = "labdemo"
+MOCK_LAB_API_PASSWORD = "labdemo123"
+
+_MOCK_LAB_ORDERS = {
+    "LAB-1001": "in fabrication, expected to be ready in about a week",
+    "LAB-2002": "shipped from the lab and arriving tomorrow",
+    "LAB-3003": "back from the lab and ready for pickup at the practice",
+}
+
+
+def _require_mock_basic_auth(request: Request) -> None:
+    auth = request.headers.get("authorization", "")
+    if not auth.startswith("Basic "):
+        raise HTTPException(status_code=401, detail="Missing Basic auth", headers={"WWW-Authenticate": "Basic"})
+    try:
+        username, _, password = base64.b64decode(auth[len("Basic "):]).decode("utf-8").partition(":")
+    except Exception:
+        raise HTTPException(status_code=401, detail="Malformed Basic auth", headers={"WWW-Authenticate": "Basic"})
+    if username != MOCK_LAB_API_USERNAME or password != MOCK_LAB_API_PASSWORD:
+        raise HTTPException(status_code=401, detail="Invalid credentials", headers={"WWW-Authenticate": "Basic"})
+
+
+class LabStatusRequest(BaseModel):
+    order_number: str
+
+
+@app.post("/mock-api/lab-status")
+async def mock_lab_status(body: LabStatusRequest, request: Request):
+    _require_mock_basic_auth(request)
+    order_number = body.order_number.strip().upper()
+    status = _MOCK_LAB_ORDERS.get(order_number)
+    if status is None:
+        return PlainTextResponse(f"No record found for order {order_number}. Please double-check the order number.")
+    return PlainTextResponse(f"Order {order_number} is {status}.")
 
 
 # Bare-bones test client (no console needed), kept for quick debugging.
