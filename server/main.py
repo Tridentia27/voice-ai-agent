@@ -10,7 +10,7 @@ from typing import Optional
 from dotenv import load_dotenv
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import PlainTextResponse, RedirectResponse
+from fastapi.responses import HTMLResponse, PlainTextResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from livekit import api
 from pydantic import BaseModel
@@ -558,6 +558,90 @@ async def mock_lab_status(body: LabStatusRequest, request: Request):
     if status is None:
         return PlainTextResponse(f"No record found for order {order_number}. Please double-check the order number.")
     return PlainTextResponse(f"Order {order_number} is {status}.")
+
+
+# ─── privacy policy / terms (required for A2P 10DLC campaign verification) ────────────────────
+#
+# Twilio's campaign reviewers need a publicly reachable page describing how SMS consent is
+# collected and the required disclosures (mobile numbers not shared for marketing, message
+# frequency, "msg & data rates may apply") — these back the campaign's message_flow description of
+# verbal opt-in during the call itself (see the scheduler agent's system prompt in store.py, which
+# actually speaks this disclosure before asking for a caller's mobile number).
+
+_LEGAL_PAGE_STYLE = """
+  body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif;
+         max-width: 720px; margin: 0 auto; padding: 40px 24px; color: #1a2421; line-height: 1.6; }
+  h1 { font-size: 1.5rem; margin-bottom: 0.25rem; }
+  h2 { font-size: 1.1rem; margin-top: 2rem; }
+  .sub { color: #5b6b66; font-size: 0.9rem; margin-bottom: 2rem; }
+  a { color: #0f6d5c; }
+"""
+
+
+@app.get("/privacy", response_class=HTMLResponse)
+def privacy_policy():
+    return f"""<!doctype html><html><head><meta charset="utf-8">
+<title>Privacy Policy — SquawkVoice Dental</title><style>{_LEGAL_PAGE_STYLE}</style></head><body>
+<h1>Privacy Policy</h1>
+<p class="sub">SquawkVoice Dental — last updated 2026</p>
+
+<p>SquawkVoice Dental is a voice AI front-desk demonstration application for a dental practice
+(shown here as "Meridian Dental Brookline"). This page describes how information collected during
+a call, including for SMS messaging, is handled.</p>
+
+<h2>Information we collect</h2>
+<p>When you call, our assistant may collect your name, date of birth, mobile phone number, email
+address, and insurance carrier, solely to look up or create your appointment record and to
+schedule, confirm, or manage a dental appointment.</p>
+
+<h2>How your mobile number is used</h2>
+<p>Your mobile number is used only to send you messages related to your own appointment —
+confirmations, reminders, and status updates. <strong>We do not sell, rent, or share your mobile
+number with third parties or affiliates for marketing or promotional purposes.</strong> Message
+frequency varies based on your appointment activity. Message and data rates may apply. Reply
+<strong>STOP</strong> to a text at any time to stop receiving messages, or <strong>HELP</strong>
+for assistance.</p>
+
+<h2>Data retention</h2>
+<p>Appointment and contact information is retained only as long as needed to provide scheduling
+services for the practice.</p>
+
+<h2>Contact</h2>
+<p>Questions about this policy can be directed to the practice through the phone number you used to
+reach this service.</p>
+</body></html>"""
+
+
+@app.get("/terms", response_class=HTMLResponse)
+def terms_of_service():
+    return f"""<!doctype html><html><head><meta charset="utf-8">
+<title>Terms of Service — SquawkVoice Dental</title><style>{_LEGAL_PAGE_STYLE}</style></head><body>
+<h1>Terms of Service</h1>
+<p class="sub">SquawkVoice Dental — last updated 2026</p>
+
+<p>By calling SquawkVoice Dental's voice assistant or exchanging text messages with it, you agree
+to these terms.</p>
+
+<h2>The service</h2>
+<p>SquawkVoice Dental is an AI-powered scheduling assistant for a dental practice (demonstrated
+here as "Meridian Dental Brookline"). It answers questions and books, reschedules, or cancels
+appointments on the practice's behalf.</p>
+
+<h2>SMS terms</h2>
+<p>If you provide a mobile number during a call, you may receive text messages about your
+appointment, or — if you are a provider — requests to confirm a booking. Message frequency varies.
+Message and data rates may apply. Reply <strong>STOP</strong> at any time to opt out of messages,
+or <strong>HELP</strong> for assistance. See our <a href="/privacy">Privacy Policy</a> for how your
+number is used.</p>
+
+<h2>No warranty</h2>
+<p>This is a demonstration application. Appointment information should be confirmed directly with
+the practice for anything time-sensitive or clinical.</p>
+
+<h2>Contact</h2>
+<p>Questions about these terms can be directed to the practice through the phone number you used to
+reach this service.</p>
+</body></html>"""
 
 
 # Bare-bones test client (no console needed), kept for quick debugging.
