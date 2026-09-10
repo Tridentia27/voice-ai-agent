@@ -376,7 +376,7 @@ class SchedulerAgent(Agent):
     async def get_availability(
         self,
         context: RunContext,
-        appointment_type: str,
+        appointment_type: Literal["D0150", "D0140", "D1110", "D1120", "D4341", "D2740", "D7140"],
         earliest_date: str,
         latest_date: str,
         time_of_day: str = "any",
@@ -464,7 +464,7 @@ class SchedulerAgent(Agent):
         self,
         context: RunContext,
         slot_id: str,
-        appointment_type: str,
+        appointment_type: Literal["D0150", "D0140", "D1110", "D1120", "D4341", "D2740", "D7140"],
         note: str = "",
     ) -> str:
         """Book the appointment for the current patient — or, for appointment types that need the
