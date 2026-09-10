@@ -428,7 +428,8 @@ def _safe_sms(to: str, body: str) -> None:
         pass
 
 
-_SMS_REPLY_RE = re.compile(r"^\s*(yes|no)\s+(\d{3,6})\s*$", re.IGNORECASE)
+_SMS_REPLY_WITH_CODE_RE = re.compile(r"^\s*(yes|no)\s+(\d{3,6})\s*$", re.IGNORECASE)
+_SMS_REPLY_BARE_RE = re.compile(r"^\s*(yes|no)\s*[.!]?\s*$", re.IGNORECASE)
 
 
 def _twiml_empty() -> PlainTextResponse:
@@ -444,20 +445,42 @@ async def twilio_sms_webhook(request: Request):
     body = (form.get("Body") or "").strip()
     from_number = form.get("From") or ""
 
-    match = _SMS_REPLY_RE.match(body)
-    if not match:
-        return _twiml_empty()
-    decision, short_code = match.group(1).upper(), match.group(2)
-
-    pending = store.get_pending_request_by_code(short_code)
-    if pending is None:
-        return _twiml_empty()
-
-    provider = store.get_provider(pending["provider_id"])
-    if not provider or provider.get("mobile_phone") != from_number:
-        # Not from the number this request was actually sent to — ignore rather than let anyone
-        # who learns a short_code confirm someone else's appointment.
-        return _twiml_empty()
+    with_code = _SMS_REPLY_WITH_CODE_RE.match(body)
+    if with_code:
+        decision, short_code = with_code.group(1).upper(), with_code.group(2)
+        pending = store.get_pending_request_by_code(short_code)
+        if pending is None:
+            return _twiml_empty()
+        provider = store.get_provider(pending["provider_id"])
+        if not provider or provider.get("mobile_phone") != from_number:
+            # Not from the number this request was actually sent to — ignore rather than let
+            # anyone who learns a short_code confirm someone else's appointment.
+            return _twiml_empty()
+    else:
+        bare = _SMS_REPLY_BARE_RE.match(body)
+        if not bare:
+            return _twiml_empty()
+        decision = bare.group(1).upper()
+        # A bare "Yes"/"No" with no code — the common, expected reply — only works when it's
+        # unambiguous which request it's about, since a provider could have more than one pending
+        # at once. Resolve by the replying number, not a code, in that single-pending case.
+        provider = store.get_provider_by_mobile_phone(from_number)
+        if not provider:
+            return _twiml_empty()
+        candidates = [
+            r for r in store.list_pending_requests_for_provider(provider["id"]) if r["status"] == "pending"
+        ]
+        if not candidates:
+            return _twiml_empty()
+        if len(candidates) > 1:
+            _safe_sms(
+                from_number,
+                "You have more than one pending request — reply with the code from the specific "
+                "text, e.g. \"YES 1234\".",
+            )
+            return _twiml_empty()
+        pending = candidates[0]
+        short_code = pending["short_code"]
 
     if pending["status"] != "pending":
         _safe_sms(from_number, f"Request {short_code} is no longer pending — no action taken.")

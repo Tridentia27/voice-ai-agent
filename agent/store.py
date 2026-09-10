@@ -880,6 +880,12 @@ def get_provider(provider_id: int) -> dict | None:
     return dict(row) if row else None
 
 
+def get_provider_by_mobile_phone(mobile_phone: str) -> dict | None:
+    with _conn() as c:
+        row = c.execute("SELECT * FROM providers WHERE mobile_phone = ?", (mobile_phone,)).fetchone()
+    return dict(row) if row else None
+
+
 def resolve_provider_name(name: str) -> dict | None:
     """Best-effort match of a caller-given provider name against the roster: exact
     (case-insensitive) match first, then a substring match either direction (so "Kayla" matches
