@@ -412,6 +412,15 @@ def api_list_pending_requests(provider_id: int):
     return store.list_pending_requests_for_provider(provider_id)
 
 
+@app.delete("/api/providers/{provider_id}/pending-requests/{request_id}")
+def api_dismiss_pending_request(provider_id: int, request_id: int):
+    # Manual escape hatch for a stale test/duplicate request — a provider can otherwise only have
+    # one truly resolve via SMS reply, and multiple pending at once forces every bare "Yes"/"No"
+    # reply to require a code (see the webhook) until something clears them out.
+    store.resolve_pending_request(request_id, "expired")
+    return {"ok": True}
+
+
 def _fmt_when(iso: str) -> str:
     from datetime import datetime as _dt
 

@@ -178,9 +178,13 @@ const PENDING_STATUS_TONE = {
 function PendingApprovals({ providerId }) {
   const [requests, setRequests] = useState(null);
 
-  useEffect(() => {
-    api.listPendingRequests(providerId).then(setRequests);
-  }, [providerId]);
+  const load = () => api.listPendingRequests(providerId).then(setRequests);
+  useEffect(load, [providerId]);
+
+  const dismiss = async (requestId) => {
+    await api.dismissPendingRequest(providerId, requestId);
+    load();
+  };
 
   if (requests === null) return <div className="text-xs" style={{ color: C.muted }}>Loading…</div>;
   if (requests.length === 0)
@@ -201,9 +205,19 @@ function PendingApprovals({ providerId }) {
           <span style={{ color: C.muted }}>· {r.appt_type_name}</span>
           <span style={{ color: C.muted }}>· {fmtSlot(r.slot_id.split("|")[1])}</span>
           <Pill tone={PENDING_STATUS_TONE[r.status] || "neutral"}>{r.status}</Pill>
-          <span className="ml-auto font-mono" style={{ color: C.muted }}>
+          <span className="font-mono" style={{ color: C.muted }}>
             code {r.short_code}
           </span>
+          {r.status === "pending" && (
+            <button
+              onClick={() => dismiss(r.id)}
+              className="ml-auto p-1 rounded"
+              style={{ color: C.rust }}
+              title="Dismiss this request without confirming or declining it"
+            >
+              <Trash2 size={13} />
+            </button>
+          )}
         </div>
       ))}
     </div>

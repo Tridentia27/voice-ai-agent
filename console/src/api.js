@@ -65,6 +65,8 @@ export const api = {
   disconnectProviderCalendar: (id) => req(`/api/providers/${id}/calendar`, { method: "DELETE" }),
   listProviderAppointments: (id) => req(`/api/providers/${id}/appointments`),
   listPendingRequests: (id) => req(`/api/providers/${id}/pending-requests`),
+  dismissPendingRequest: (providerId, requestId) =>
+    req(`/api/providers/${providerId}/pending-requests/${requestId}`, { method: "DELETE" }),
   listProviderBlocks: (id) => req(`/api/providers/${id}/blocks`),
   createProviderBlock: (id, block) =>
     req(`/api/providers/${id}/blocks`, { method: "POST", body: JSON.stringify(block) }),
