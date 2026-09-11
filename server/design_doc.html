@@ -1,0 +1,732 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>SquawkVoice Dental — System Reference</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Archivo:wght@500;600;700&family=Source+Serif+4:opsz,wght@8..60,400;8..60,600&family=IBM+Plex+Mono:wght@400;500;600&display=swap" rel="stylesheet">
+<style>
+  :root {
+    color-scheme: light dark;
+    --bg: #F6F8F7;
+    --surface: #FFFFFF;
+    --surface-2: #EFF3F1;
+    --ink: #16211D;
+    --muted: #5B6B65;
+    --faint: #8A968F;
+    --accent: #0F6D5C;
+    --accent-ink: #FFFFFF;
+    --line: #E1E6E3;
+    --line-strong: #C9D2CD;
+    --code-bg: #EEF3F1;
+    --warn: #8A5A17;
+    --warn-bg: #FBF0DD;
+    --bad: #9A4038;
+    --bad-bg: #FBE9E7;
+    --good: #1F6E4E;
+    --good-bg: #E4F3EA;
+    --post-bg: #E3EEFB;
+    --post-fg: #245A96;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #10161A;
+      --surface: #161F1C;
+      --surface-2: #1C2622;
+      --ink: #E7EEEA;
+      --muted: #8FA39C;
+      --faint: #64766F;
+      --accent: #4FD8B8;
+      --accent-ink: #0A1613;
+      --line: #26312D;
+      --line-strong: #34423C;
+      --code-bg: #1B2521;
+      --warn: #E4B75C;
+      --warn-bg: #2B2413;
+      --bad: #E28A82;
+      --bad-bg: #2C1917;
+      --good: #7BD8A8;
+      --good-bg: #142B20;
+      --post-bg: #17263A;
+      --post-fg: #7DAEDE;
+    }
+  }
+
+  * { box-sizing: border-box; }
+  html { background: var(--bg); }
+  body {
+    margin: 0;
+    background: var(--bg);
+    color: var(--ink);
+    font-family: "Source Serif 4", Georgia, "Times New Roman", serif;
+    font-size: 16.5px;
+    line-height: 1.65;
+    -webkit-font-smoothing: antialiased;
+  }
+  img { max-width: 100%; }
+  [hidden] { display: none !important; }
+  h1, h2, h3, h4, .eyebrow, nav, .mono, code, pre, .tag, th, .callpath {
+    font-family: "Archivo", "Segoe UI", sans-serif;
+  }
+  .mono, code, pre, .path, .schema-col, .schema-type, kbd {
+    font-family: "IBM Plex Mono", ui-monospace, Menlo, Consolas, monospace;
+  }
+  h1, h2, h3 { text-wrap: balance; font-weight: 700; color: var(--ink); }
+  p { max-width: 68ch; }
+  a { color: var(--accent); }
+  ::selection { background: var(--accent); color: var(--accent-ink); }
+
+  .shell {
+    display: grid;
+    grid-template-columns: 260px minmax(0, 1fr);
+    max-width: 1180px;
+    margin: 0 auto;
+  }
+  @media (max-width: 900px) {
+    .shell { grid-template-columns: 1fr; }
+    nav.toc { display: none; }
+  }
+
+  nav.toc {
+    position: sticky;
+    top: 0;
+    align-self: start;
+    height: 100vh;
+    overflow-y: auto;
+    padding: 32px 20px 32px 28px;
+    border-right: 1px solid var(--line);
+    font-size: 13px;
+  }
+  nav.toc .brand { font-weight: 700; font-size: 15px; letter-spacing: 0.01em; color: var(--ink); margin-bottom: 2px; }
+  nav.toc .brand-sub { color: var(--faint); font-size: 11.5px; margin-bottom: 22px; letter-spacing: 0.04em; text-transform: uppercase; }
+  nav.toc .grp { margin-bottom: 18px; }
+  nav.toc .grp-label { color: var(--faint); font-size: 10.5px; text-transform: uppercase; letter-spacing: 0.08em; margin-bottom: 6px; }
+  nav.toc a { display: block; color: var(--muted); text-decoration: none; padding: 4px 0; border-left: 2px solid transparent; padding-left: 10px; margin-left: -12px; }
+  nav.toc a:hover { color: var(--ink); border-left-color: var(--line-strong); }
+  nav.toc a:focus-visible, a:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+
+  main { padding: 48px 44px 120px; min-width: 0; }
+  @media (max-width: 640px) { main { padding: 32px 20px 100px; } }
+
+  header.hero { margin-bottom: 56px; padding-bottom: 28px; border-bottom: 1px solid var(--line); }
+  header.hero .eyebrow { font-size: 12px; letter-spacing: 0.1em; text-transform: uppercase; color: var(--accent); font-weight: 600; margin-bottom: 10px; }
+  header.hero h1 { font-size: 2.3rem; margin: 0 0 10px; line-height: 1.1; }
+  header.hero .dek { color: var(--muted); font-size: 1.02rem; max-width: 62ch; }
+  header.hero .meta { display: flex; flex-wrap: wrap; gap: 18px; margin-top: 20px; font-size: 12.5px; color: var(--faint); }
+  header.hero .meta b { color: var(--muted); font-weight: 600; }
+
+  section { margin-bottom: 64px; scroll-margin-top: 20px; }
+  section h2 { font-size: 1.5rem; display: flex; align-items: baseline; gap: 10px; margin: 0 0 6px; }
+  section h2 .num { color: var(--faint); font-size: 0.85rem; font-weight: 600; }
+  section > .lede { color: var(--muted); margin-top: 0; margin-bottom: 24px; }
+  h3 { font-size: 1.12rem; margin: 30px 0 10px; }
+  h4 { font-size: 0.98rem; margin: 20px 0 8px; color: var(--muted); font-weight: 600; }
+
+  .arch { display: flex; flex-direction: column; gap: 0; border: 1px solid var(--line); border-radius: 10px; overflow: hidden; margin: 20px 0 8px; background: var(--surface); }
+  .arch-row { display: flex; }
+  .arch-row + .arch-row { border-top: 1px solid var(--line); }
+  .arch-box { flex: 1; padding: 16px 18px; border-right: 1px solid var(--line); font-family: "Archivo", sans-serif; }
+  .arch-box:last-child { border-right: none; }
+  .arch-box .t { font-weight: 700; font-size: 13.5px; margin-bottom: 3px; }
+  .arch-box .s { color: var(--muted); font-size: 12px; line-height: 1.5; font-family: "Source Serif 4", serif; }
+  .arch-box.accent { background: var(--surface-2); }
+  .arch-arrow { text-align: center; color: var(--faint); font-size: 12px; padding: 5px 0; font-family: "Archivo", sans-serif; }
+
+  .panel { border: 1px solid var(--line); border-radius: 10px; background: var(--surface); padding: 20px 24px; margin: 18px 0; }
+  .panel + .panel { margin-top: 14px; }
+
+  .grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; }
+  .grid3 { display: grid; grid-template-columns: repeat(3, 1fr); gap: 14px; }
+  @media (max-width: 720px) { .grid2, .grid3 { grid-template-columns: 1fr; } }
+
+  .stat { border: 1px solid var(--line); border-radius: 10px; background: var(--surface); padding: 14px 16px; }
+  .stat .n { font-family: "Archivo", sans-serif; font-weight: 700; font-size: 1.6rem; font-variant-numeric: tabular-nums; }
+  .stat .l { color: var(--muted); font-size: 12px; margin-top: 2px; }
+
+  .ep-group { border: 1px solid var(--line); border-radius: 10px; overflow: hidden; margin: 16px 0; background: var(--surface); }
+  .ep { display: flex; align-items: flex-start; gap: 12px; padding: 11px 16px; }
+  .ep + .ep { border-top: 1px solid var(--line); }
+  .ep .verb { flex: 0 0 auto; font-size: 11px; font-weight: 700; padding: 2px 7px; border-radius: 5px; letter-spacing: 0.02em; min-width: 46px; text-align: center; }
+  .verb.get { background: var(--good-bg); color: var(--good); }
+  .verb.post { background: var(--post-bg); color: var(--post-fg); }
+  .verb.put { background: var(--warn-bg); color: var(--warn); }
+  .verb.delete { background: var(--bad-bg); color: var(--bad); }
+  .ep .path { font-size: 13px; font-weight: 600; }
+  .ep .desc { color: var(--muted); font-size: 12.5px; margin-left: auto; text-align: right; max-width: 46%; font-family: "Source Serif 4", serif; }
+  @media (max-width: 640px) { .ep { flex-wrap: wrap; } .ep .desc { max-width: 100%; text-align: left; margin-left: 0; } }
+
+  .schema { border: 1px solid var(--line); border-radius: 10px; overflow: hidden; margin: 14px 0; background: var(--surface); }
+  .schema .head { padding: 10px 16px; background: var(--surface-2); border-bottom: 1px solid var(--line); display: flex; align-items: baseline; gap: 10px; justify-content: space-between; }
+  .schema .head .name { font-family: "IBM Plex Mono", monospace; font-weight: 700; font-size: 13.5px; }
+  .schema .head .note { font-size: 11.5px; color: var(--muted); font-family: "Source Serif 4", serif; }
+  .schema table { width: 100%; border-collapse: collapse; font-size: 12.8px; }
+  .schema td, .schema th { padding: 7px 16px; text-align: left; vertical-align: top; }
+  .schema thead th { color: var(--faint); font-size: 10.5px; text-transform: uppercase; letter-spacing: 0.06em; font-weight: 600; }
+  .schema tbody tr + tr td { border-top: 1px solid var(--line); }
+  .schema-col { font-weight: 600; }
+  .schema td.note-col { color: var(--muted); font-family: "Source Serif 4", serif; font-size: 12.5px; }
+  .wrap-x { overflow-x: auto; }
+
+  .agent-card { border: 1px solid var(--line); border-radius: 10px; background: var(--surface); padding: 18px 20px; }
+  .agent-card h4 { margin: 0 0 4px; color: var(--ink); font-size: 1rem; }
+  .agent-card .role { font-size: 11px; color: var(--faint); text-transform: uppercase; letter-spacing: 0.06em; margin-bottom: 10px; }
+  .agent-card p { font-size: 13.5px; color: var(--muted); margin: 0 0 12px; }
+  .tag-row { display: flex; flex-wrap: wrap; gap: 6px; }
+  .tag { font-size: 11.5px; padding: 3px 8px; border-radius: 20px; background: var(--code-bg); color: var(--ink); border: 1px solid var(--line); }
+  .tag.handoff { background: var(--surface-2); color: var(--accent); border-color: var(--line-strong); font-weight: 600; }
+
+  .flow { counter-reset: step; list-style: none; margin: 18px 0; padding: 0; }
+  .flow li { position: relative; padding: 2px 0 22px 38px; border-left: 1px solid var(--line); margin-left: 13px; }
+  .flow li:last-child { border-left-color: transparent; padding-bottom: 0; }
+  .flow li::before {
+    counter-increment: step; content: counter(step);
+    position: absolute; left: -13px; top: 0;
+    width: 26px; height: 26px; border-radius: 50%;
+    background: var(--surface); border: 1px solid var(--line-strong);
+    display: flex; align-items: center; justify-content: center;
+    font-family: "Archivo", sans-serif; font-weight: 700; font-size: 12px; color: var(--accent);
+  }
+  .flow .t { font-weight: 600; font-family: "Archivo", sans-serif; font-size: 14px; margin-bottom: 3px; }
+  .flow .d { color: var(--muted); font-size: 13.5px; }
+  .flow .sms { display: inline-block; margin-top: 8px; padding: 8px 12px; border-radius: 8px; background: var(--code-bg); border: 1px solid var(--line); font-family: "IBM Plex Mono", monospace; font-size: 12px; color: var(--ink); }
+
+  .callout { border-radius: 10px; padding: 14px 18px; font-size: 13.5px; margin: 16px 0; border: 1px solid var(--line); background: var(--surface-2); color: var(--muted); }
+  .callout p { margin: 0; color: inherit; max-width: none; }
+  .callout .t { font-weight: 700; font-family: "Archivo", sans-serif; margin-bottom: 3px; display: block; color: var(--ink); }
+
+  .issue { border: 1px solid var(--line); border-radius: 10px; padding: 14px 18px; margin: 12px 0; background: var(--surface); }
+  .issue .top { display: flex; align-items: center; gap: 10px; margin-bottom: 6px; flex-wrap: wrap; }
+  .issue .status { font-size: 10.5px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.04em; padding: 2px 8px; border-radius: 20px; }
+  .status.blocked { background: var(--bad-bg); color: var(--bad); }
+  .status.pending { background: var(--warn-bg); color: var(--warn); }
+  .status.watch { background: var(--surface-2); color: var(--muted); border: 1px solid var(--line); }
+  .issue h4 { margin: 0; font-size: 14.5px; color: var(--ink); }
+  .issue p { font-size: 13px; color: var(--muted); margin: 0; max-width: none; }
+
+  .tree { font-family: "IBM Plex Mono", monospace; font-size: 12.5px; line-height: 1.9; background: var(--surface); border: 1px solid var(--line); border-radius: 10px; padding: 18px 22px; overflow-x: auto; }
+  .tree .d { color: var(--accent); font-weight: 600; }
+  .tree .c { color: var(--faint); }
+  .tree .file { color: var(--ink); }
+
+  code { background: var(--code-bg); padding: 1.5px 5px; border-radius: 4px; font-size: 0.87em; }
+  pre { background: var(--code-bg); border: 1px solid var(--line); border-radius: 8px; padding: 14px 16px; overflow-x: auto; font-size: 12.5px; line-height: 1.6; }
+  pre code { background: none; padding: 0; }
+
+  table.kv { width: 100%; border-collapse: collapse; font-size: 13px; }
+  table.kv td { padding: 6px 0; border-top: 1px solid var(--line); }
+  table.kv tr:first-child td { border-top: none; }
+  table.kv td:first-child { width: 190px; color: var(--muted); font-family: "IBM Plex Mono", monospace; font-size: 12px; }
+
+  footer.doc-footer { color: var(--faint); font-size: 12px; padding-top: 24px; border-top: 1px solid var(--line); }
+</style>
+</head>
+<body>
+<div class="shell">
+  <nav class="toc">
+    <div class="brand">SquawkVoice Dental</div>
+    <div class="brand-sub">System Reference</div>
+
+    <div class="grp">
+      <div class="grp-label">Orientation</div>
+      <a href="#overview">Overview &amp; stack</a>
+      <a href="#architecture">Architecture</a>
+    </div>
+    <div class="grp">
+      <div class="grp-label">Agent layer</div>
+      <a href="#agents">Agent roster</a>
+      <a href="#triage">Triage</a>
+      <a href="#agent-studio">Agent Studio</a>
+    </div>
+    <div class="grp">
+      <div class="grp-label">Core flows</div>
+      <a href="#booking-flow">Booking &amp; SMS approval</a>
+      <a href="#calendar">Google Calendar sync</a>
+      <a href="#telephony">Telephony (PSTN)</a>
+    </div>
+    <div class="grp">
+      <div class="grp-label">Reference</div>
+      <a href="#data-model">Data model</a>
+      <a href="#api">API reference</a>
+      <a href="#console">Console</a>
+      <a href="#files">File map</a>
+    </div>
+    <div class="grp">
+      <div class="grp-label">Operations</div>
+      <a href="#deployment">Deployment</a>
+      <a href="#open-issues">Open issues</a>
+    </div>
+  </nav>
+
+  <main>
+    <header class="hero">
+      <div class="eyebrow">System reference · living document</div>
+      <h1>SquawkVoice Dental</h1>
+      <p class="dek">An AI front-desk voice agent for a dental practice — answers calls, triages
+      urgency, books appointments against real provider availability, routes anything needing a
+      dentist's judgment through a two-way SMS approval, and keeps every call, booking, and text
+      visible in an operator console.</p>
+      <div class="meta">
+        <span><b>Practice modeled</b> Meridian Dental Brookline</span>
+        <span><b>Voice</b> LiveKit Cloud + Anthropic Claude</span>
+        <span><b>Last updated</b> 2026-09-10</span>
+      </div>
+    </header>
+
+    <section id="overview">
+      <h2><span class="num">01</span> Overview &amp; stack</h2>
+      <p class="lede">One Render service runs three cooperating processes against one shared SQLite
+      file — a voice agent worker, a FastAPI server, and the console it serves.</p>
+
+      <div class="grid3">
+        <div class="stat"><div class="n">3</div><div class="l">agent roles + Agent Studio custom agents</div></div>
+        <div class="stat"><div class="n">15</div><div class="l">SQLite tables</div></div>
+        <div class="stat"><div class="n">36</div><div class="l">API + webhook routes</div></div>
+      </div>
+
+      <div class="panel" style="margin-top:20px;">
+        <table class="kv">
+          <tr><td>Transport</td><td>LiveKit Cloud — WebRTC (browser Test Call) and SIP/PSTN (real phone number)</td></tr>
+          <tr><td>STT / TTS</td><td>Deepgram Nova-3 / Inworld TTS-2, both via LiveKit Inference (no separate vendor keys)</td></tr>
+          <tr><td>LLM</td><td>Anthropic Claude — <code>claude-haiku-4-5-20251001</code>, direct API (not available via LiveKit Inference)</td></tr>
+          <tr><td>PMS</td><td>Local SQLite (<code>agent/store.py</code>) standing in for Open Dental — same tool contracts, swappable later</td></tr>
+          <tr><td>Server</td><td>FastAPI — LiveKit tokens, console data API, Twilio webhook, legal pages, mock test API</td></tr>
+          <tr><td>Console</td><td>React + Vite + Tailwind — Inbox, Agents (rules/prompts/studio), Providers, Test Call</td></tr>
+          <tr><td>SMS</td><td>Twilio — provider approval requests + patient confirmations, A2P 10DLC registered sender</td></tr>
+          <tr><td>Calendar</td><td>Google Calendar — per-provider OAuth, one-way write on booking</td></tr>
+        </table>
+      </div>
+    </section>
+
+    <section id="architecture">
+      <h2><span class="num">02</span> Architecture</h2>
+      <p class="lede">Deliberately one container, one disk. The agent and the server are separate
+      OS processes (<code>start.sh</code> backgrounds the agent, foregrounds uvicorn) that both
+      import <code>store.py</code> directly rather than talking to each other over HTTP — it's
+      pure stdlib, so it loads unmodified in the agent's Python 3.12 venv and the server's 3.9 venv.</p>
+
+      <div class="arch">
+        <div class="arch-row">
+          <div class="arch-box"><div class="t">Caller</div><div class="s">Browser (Test Call) or a real phone via the LiveKit SIP number</div></div>
+          <div class="arch-box"><div class="t">Provider / Patient</div><div class="s">Ordinary SMS — no app, no login</div></div>
+        </div>
+        <div class="arch-arrow">↓ WebRTC / SIP&emsp;&emsp;&emsp;&emsp;&emsp;&emsp;&emsp;&emsp;&emsp;&emsp;↓ SMS</div>
+        <div class="arch-row">
+          <div class="arch-box accent">
+            <div class="t">Agent worker · agent/agent.py</div>
+            <div class="s">LiveKit AgentSession · FrontDeskAgent → SchedulerAgent → EmergencyTransferAgent handoff chain · records every turn</div>
+          </div>
+          <div class="arch-box accent">
+            <div class="t">FastAPI server · server/main.py</div>
+            <div class="s">Issues tokens, serves the console + API, receives the Twilio webhook, hosts /privacy /terms</div>
+          </div>
+        </div>
+        <div class="arch-arrow">↓ same filesystem, same import ↓</div>
+        <div class="arch-row">
+          <div class="arch-box">
+            <div class="t">store.py + squawkvoice.db</div>
+            <div class="s">Pure-stdlib SQLite mock PMS on a persistent disk at <code class="path">/var/data</code> — survives redeploys</div>
+          </div>
+        </div>
+      </div>
+      <p style="font-size:13px;color:var(--muted);margin-top:10px;">Both processes run in one Render <b>Standard</b> instance — a persistent disk only attaches to a single instance, and a split deployment would give the agent and the console two different, unsynced views of the same call.</p>
+    </section>
+
+    <section id="agents">
+      <h2><span class="num">03</span> Agent roster</h2>
+      <p class="lede">Handoff is LiveKit's native primitive — a tool returns <code>(NewAgent(chat_ctx=self.chat_ctx), message)</code> — not a separate orchestration framework. Every built-in agent and skill below is also visible live in the console's <a href="#agent-studio">Agent Studio</a>.</p>
+
+      <div class="grid3">
+        <div class="agent-card">
+          <div class="role">Entry point</div>
+          <h4>Front Desk</h4>
+          <p>Greets, answers FAQ / insurance / fee questions, triages urgency, routes to a specialist by name. Hands off the moment a caller wants to book.</p>
+          <div class="tag-row">
+            <span class="tag">check_insurance_participation</span>
+            <span class="tag">get_fee_range</span>
+            <span class="tag">list_providers</span>
+            <span class="tag">classify_urgency</span>
+            <span class="tag">transfer_to_human</span>
+            <span class="tag">request_callback</span>
+            <span class="tag handoff">→ start_booking</span>
+            <span class="tag handoff">→ classify_urgency (EMERGENT)</span>
+          </div>
+        </div>
+        <div class="agent-card">
+          <div class="role">Booking</div>
+          <h4>Scheduler</h4>
+          <p>Identifies/creates the patient, checks real availability, books — or, for a
+          non-auto-bookable type, kicks off the SMS approval flow instead of booking directly.</p>
+          <div class="tag-row">
+            <span class="tag">lookup_patient</span>
+            <span class="tag">create_patient</span>
+            <span class="tag">get_availability</span>
+            <span class="tag">book_appointment</span>
+            <span class="tag">reschedule_appointment</span>
+            <span class="tag">cancel_appointment</span>
+            <span class="tag">list_appointments</span>
+            <span class="tag handoff">→ classify_urgency (EMERGENT)</span>
+          </div>
+        </div>
+        <div class="agent-card">
+          <div class="role">Deterministic</div>
+          <h4>Emergency Transfer</h4>
+          <p>Reached only when triage returns EMERGENT. Deliberately owns <em>zero</em> booking
+          tools — "no booking after an emergency" is structural, not a prompt rule the model could argue past.</p>
+          <div class="tag-row">
+            <span class="tag">(no tools — fixed script only)</span>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section id="triage">
+      <h3 style="margin-top:0;">Triage</h3>
+      <p><code class="path">agent/triage.py</code> is a deterministic keyword-rule engine for
+      <b>EMERGENT</b>, with a Claude fallback that is only ever allowed to return <b>URGENT</b> or
+      <b>ROUTINE</b> — the architecture never lets the model decide something is an emergency on
+      its own judgment alone.</p>
+    </section>
+
+    <section id="agent-studio">
+      <h2><span class="num">04</span> Agent Studio</h2>
+      <p class="lede">The console's Agents → Agent Studio tab is a live, merged view of code-defined
+      agents (<code class="path">agent/agent_catalog.py</code>, hand-maintained since it can't
+      import <code>livekit.agents</code> from the server's venv) and console-created custom
+      agents/skills, stored in SQLite and layered on at request time by
+      <code>_merged_agent_catalog()</code>.</p>
+
+      <h4>Custom skills are webhooks, not code</h4>
+      <p>A custom skill is a name, description, URL, auth (none / Basic / Bearer), and a list of
+      parameters. At call time, <code class="path">agent/custom_skills.py</code> builds a
+      <code>RawFunctionTool</code> from that JSON schema and POSTs the model's arguments to the
+      URL. A request timeout, a response-size cap, and an SSRF guard (resolves the host and refuses
+      private / loopback / link-local / reserved addresses — including the cloud metadata-endpoint
+      case) all sit between the model and the network.</p>
+
+      <h4>Custom agents</h4>
+      <p>A prompt plus whichever skills and handoffs get wired to it in the console —
+      instantiated by <code>DynamicAgent</code>, resolved the same way built-in handoff targets
+      are, through one <code>instantiate_agent(agent_id, …)</code> function.</p>
+    </section>
+
+    <section id="booking-flow">
+      <h2><span class="num">05</span> Booking &amp; the SMS approval flow</h2>
+      <p class="lede">Every appointment type has an <code>agent_may_book</code> flag (toggled live
+      in Booking rules). Cleanings and routine exams book instantly. Crowns, extractions, and
+      scaling &amp; root planing need the assigned provider's own sign-off first — the agent still
+      does all the scheduling work, a human just approves the specific slot by text.</p>
+
+      <ol class="flow">
+        <li>
+          <div class="t">Caller books a restricted type</div>
+          <div class="d">Scheduler runs <code>get_availability</code> exactly as it would for any
+          booking, and finds a real open slot.</div>
+        </li>
+        <li>
+          <div class="t">book_appointment checks the gate</div>
+          <div class="d"><code>agent_may_book</code> is false for this type → instead of booking,
+          it creates a row in <code>pending_appointment_requests</code> with a 4-digit
+          <code>short_code</code> and texts the provider.</div>
+          <div class="sms">SquawkVoice: Nathan Lamb wants a Extraction — erupted tooth, Mon Sep 14 at 10:15 AM.<br>Reply YES 9998 to confirm, NO 9998 to decline.</div>
+        </li>
+        <li>
+          <div class="t">Provider replies from their phone</div>
+          <div class="d">Twilio POSTs to <code class="path">/webhooks/twilio/sms</code> — this
+          lands on the FastAPI server, not the agent, since the provider isn't on a LiveKit call.
+          A bare <b>"Yes"</b>/<b>"No"</b> resolves by phone number when exactly one request is
+          pending for that provider; with more than one outstanding, the reply must include the
+          code (<code>YES 9998</code>) and the server never guesses which one is meant.</div>
+        </li>
+        <li>
+          <div class="t">Confirmed → the same booking path, for real</div>
+          <div class="d">The slot is re-checked for conflicts, then
+          <code>store.book_appointment(bypass_agent_gate=True)</code> — a narrow, explicit bypass
+          of the gate that exists for exactly one caller, the human-approved webhook — creates the
+          appointment, adds it to the provider's Google Calendar if connected, and texts both the
+          provider and the patient a confirmation.</div>
+        </li>
+        <li>
+          <div class="t">Declined, expired, or the slot's gone</div>
+          <div class="d">Any of the three flags the conversation <code>needs_human</code> and texts
+          the patient that someone will call to find another time — never a silent dead end.</div>
+        </li>
+      </ol>
+
+      <div class="callout"><span class="t">Console visibility</span>Providers → a provider's
+      card → "SMS approval requests" shows every request's status (pending / confirmed / declined
+      / slot_taken / expired) and its code, with a dismiss action for a stale one.</div>
+    </section>
+
+    <section id="calendar">
+      <h3 style="margin-top:0;">Google Calendar sync</h3>
+      <p>Each provider connects their own calendar once (Providers → Connect Calendar, its own
+      OAuth app — separate from any claude.ai connector). The sync is <b>one-way</b>: a booking
+      writes an event to the provider's calendar, but availability is never read back from it —
+      <code>compute_slots()</code> only checks this app's own <code>appointments</code> table plus
+      any <code>provider_blocks</code> the provider has set. A real conflict that exists only on
+      their actual calendar isn't visible to the scheduler.</p>
+    </section>
+
+    <section id="telephony">
+      <h3 style="margin-top:0;">Telephony (PSTN)</h3>
+      <p>The worker registers under <code>agent_name="dental-front-desk"</code>, which switches it
+      to <b>explicit dispatch only</b> — so the server's <code>/token</code> endpoint also attaches
+      a <code>RoomConfiguration</code> requesting that same agent for every browser call, or it
+      would silently join a room with nothing dispatched into it. A LiveKit SIP dispatch rule binds
+      a purchased number to the same agent name for real inbound calls. See <a href="#open-issues">Open issues</a> — this path is not yet working end-to-end.</p>
+    </section>
+
+    <section id="data-model">
+      <h2><span class="num">06</span> Data model</h2>
+      <p class="lede">One SQLite file, WAL-mode (so the console's polling reads don't stall the
+      agent's writes), forward-only migrations in <code>_migrate()</code>.</p>
+
+      <div class="wrap-x">
+      <div class="schema">
+        <div class="head"><span class="name">patients</span><span class="note">a caller identified or created mid-call</span></div>
+        <table><tbody>
+          <tr><td class="schema-col">id, first_name, last_name, date_of_birth</td><td class="note-col">lookup key: first + last + DOB</td></tr>
+          <tr><td class="schema-col">mobile_phone, email, insurance_carrier</td><td class="note-col">mobile_phone is where booking confirmations go</td></tr>
+        </tbody></table>
+      </div>
+
+      <div class="schema">
+        <div class="head"><span class="name">providers</span><span class="note">the roster the agent books against</span></div>
+        <table><tbody>
+          <tr><td class="schema-col">name, credential, specialization</td><td class="note-col">credential (DDS/RDH) gates which appointment types they're eligible for at all</td></tr>
+          <tr><td class="schema-col">email, google_refresh_token, calendar_connected_at</td><td class="note-col">Google Calendar OAuth</td></tr>
+          <tr><td class="schema-col">mobile_phone</td><td class="note-col">where SMS approval requests are sent</td></tr>
+        </tbody></table>
+      </div>
+
+      <div class="schema">
+        <div class="head"><span class="name">appointment_types</span><span class="note">7 seeded ADA-style codes</span></div>
+        <table><tbody>
+          <tr><td class="schema-col">code, name, minutes, provider_class</td><td class="note-col">e.g. D0150 comprehensive exam (DDS, 60 min), D7140 extraction (DDS, 45 min)</td></tr>
+          <tr><td class="schema-col">agent_may_book</td><td class="note-col">the booking-flow gate, toggled live in the console</td></tr>
+          <tr><td class="schema-col">is_urgent_slot</td><td class="note-col">reserved-slot marker for urgent exams</td></tr>
+        </tbody></table>
+      </div>
+
+      <div class="schema">
+        <div class="head"><span class="name">appointments</span></div>
+        <table><tbody>
+          <tr><td class="schema-col">patient_id, provider_id, appt_type_code</td><td class="note-col">—</td></tr>
+          <tr><td class="schema-col">start_at, end_at</td><td class="note-col">naive, practice-local wall-clock — never a UTC instant</td></tr>
+          <tr><td class="schema-col">status, note, created_at</td><td class="note-col">created_at is the real server-clock booking event</td></tr>
+        </tbody></table>
+      </div>
+
+      <div class="schema">
+        <div class="head"><span class="name">provider_blocks</span><span class="note">availability overrides, set in the console</span></div>
+        <table><tbody>
+          <tr><td class="schema-col">provider_id, kind</td><td class="note-col"><code>unavailable</code> carves out time; <code>available</code> opens extra time beyond Mon–Fri 8–5</td></tr>
+          <tr><td class="schema-col">start_at, end_at, reason</td><td class="note-col">—</td></tr>
+        </tbody></table>
+      </div>
+
+      <div class="schema">
+        <div class="head"><span class="name">pending_appointment_requests</span><span class="note">the SMS approval queue</span></div>
+        <table><tbody>
+          <tr><td class="schema-col">short_code</td><td class="note-col">unique 4-digit code a provider's reply references</td></tr>
+          <tr><td class="schema-col">conversation_id, patient_id, provider_id, appt_type_code, slot_id, note</td><td class="note-col">everything needed to actually book once approved</td></tr>
+          <tr><td class="schema-col">status, created_at, resolved_at</td><td class="note-col">pending → confirmed / declined / slot_taken / expired (24h)</td></tr>
+        </tbody></table>
+      </div>
+
+      <div class="schema">
+        <div class="head"><span class="name">conversations</span> / <span class="name">turns</span> / <span class="name">actions</span> / <span class="name">triage_events</span><span class="note">the call record, driving the Inbox</span></div>
+        <table><tbody>
+          <tr><td class="schema-col">conversations</td><td class="note-col">id = the LiveKit room name, channel, started/ended_at, outcome, summary, needs_human</td></tr>
+          <tr><td class="schema-col">turns</td><td class="note-col">every caller/agent line, tagged with which agent (front_desk / scheduler / …) said it</td></tr>
+          <tr><td class="schema-col">actions</td><td class="note-col">every tool call: args, result_status, detail — the "what the agent did" trail</td></tr>
+          <tr><td class="schema-col">triage_events</td><td class="note-col">utterance, level, matched_rule, decided_by (rule engine vs. Claude fallback)</td></tr>
+        </tbody></table>
+      </div>
+
+      <div class="schema">
+        <div class="head"><span class="name">agent_configs</span><span class="note">editable system prompts</span></div>
+        <table><tbody>
+          <tr><td class="schema-col">role, instructions, version, published_at</td><td class="note-col">edited live in Agents → Prompts, versioned on every publish</td></tr>
+        </tbody></table>
+      </div>
+
+      <div class="schema">
+        <div class="head"><span class="name">custom_skills</span> / <span class="name">custom_agents</span> / <span class="name">agent_skill_links</span> / <span class="name">agent_handoff_links</span><span class="note">Agent Studio</span></div>
+        <table><tbody>
+          <tr><td class="schema-col">custom_skills</td><td class="note-col">name, description, webhook_url, auth_type/username/password/token, params (JSON)</td></tr>
+          <tr><td class="schema-col">custom_agents</td><td class="note-col">id (slug), name, description, instructions</td></tr>
+          <tr><td class="schema-col">*_links</td><td class="note-col">which agent has which skill; which agent hands off to which, and under what condition</td></tr>
+        </tbody></table>
+      </div>
+      </div>
+    </section>
+
+    <section id="api">
+      <h2><span class="num">07</span> API reference</h2>
+      <p class="lede">Everything under <code class="path">/api/*</code> backs the console;
+      <code class="path">/token</code>, <code class="path">/webhooks/*</code>,
+      <code class="path">/mock-api/*</code>, and the two legal pages serve LiveKit, Twilio, and
+      Twilio's campaign reviewers respectively.</p>
+
+      <h4>Voice &amp; calls</h4>
+      <div class="ep-group">
+        <div class="ep"><span class="verb get">GET</span><span class="path">/token</span><span class="desc">Issues a LiveKit token with explicit agent dispatch attached</span></div>
+        <div class="ep"><span class="verb get">GET</span><span class="path">/api/conversations</span><span class="desc">List calls, filterable by needs_human / outcome</span></div>
+        <div class="ep"><span class="verb get">GET</span><span class="path">/api/conversations/{id}</span><span class="desc">Full transcript + action trail + triage events</span></div>
+        <div class="ep"><span class="verb get">GET</span><span class="path">/api/metrics</span><span class="desc">Total / answered / booked / escalated counts</span></div>
+      </div>
+
+      <h4>Booking rules &amp; prompts</h4>
+      <div class="ep-group">
+        <div class="ep"><span class="verb get">GET</span><span class="path">/api/appointment-types</span><span class="desc">—</span></div>
+        <div class="ep"><span class="verb put">PUT</span><span class="path">/api/appointment-types/{code}</span><span class="desc">Toggle agent_may_book</span></div>
+        <div class="ep"><span class="verb get">GET</span><span class="path">/api/agent-configs</span><span class="desc">—</span></div>
+        <div class="ep"><span class="verb put">PUT</span><span class="path">/api/agent-configs/{role}</span><span class="desc">Publish a new prompt version, live immediately</span></div>
+      </div>
+
+      <h4>Agent Studio</h4>
+      <div class="ep-group">
+        <div class="ep"><span class="verb get">GET</span><span class="path">/api/agent-catalog</span><span class="desc">Merged built-in + custom agents/skills/handoffs</span></div>
+        <div class="ep"><span class="verb get">GET</span><span class="path">/api/custom-skills</span><span class="desc">Secrets redacted</span></div>
+        <div class="ep"><span class="verb post">POST</span><span class="path">/api/custom-skills</span><span class="desc">—</span></div>
+        <div class="ep"><span class="verb delete">DELETE</span><span class="path">/api/custom-skills/{id}</span><span class="desc">—</span></div>
+        <div class="ep"><span class="verb get">GET</span><span class="path">/api/custom-agents</span><span class="desc">—</span></div>
+        <div class="ep"><span class="verb post">POST</span><span class="path">/api/custom-agents</span><span class="desc">—</span></div>
+        <div class="ep"><span class="verb delete">DELETE</span><span class="path">/api/custom-agents/{id}</span><span class="desc">—</span></div>
+        <div class="ep"><span class="verb post">POST</span><span class="path">/api/agent-skill-links</span><span class="desc">Attach a skill to an agent</span></div>
+        <div class="ep"><span class="verb delete">DELETE</span><span class="path">/api/agent-skill-links/{agent}/{skill}</span><span class="desc">—</span></div>
+        <div class="ep"><span class="verb post">POST</span><span class="path">/api/agent-handoff-links</span><span class="desc">Wire a handoff + its condition</span></div>
+        <div class="ep"><span class="verb delete">DELETE</span><span class="path">/api/agent-handoff-links/{from}/{to}</span><span class="desc">—</span></div>
+      </div>
+
+      <h4>Providers</h4>
+      <div class="ep-group">
+        <div class="ep"><span class="verb get">GET</span><span class="path">/api/providers</span><span class="desc">—</span></div>
+        <div class="ep"><span class="verb post">POST</span><span class="path">/api/providers</span><span class="desc">—</span></div>
+        <div class="ep"><span class="verb put">PUT</span><span class="path">/api/providers/{id}</span><span class="desc">name / credential / specialization / mobile_phone</span></div>
+        <div class="ep"><span class="verb delete">DELETE</span><span class="path">/api/providers/{id}</span><span class="desc">409 if they have appointments/blocks/pending requests on file</span></div>
+        <div class="ep"><span class="verb put">PUT</span><span class="path">/api/providers/{id}/email</span><span class="desc">—</span></div>
+        <div class="ep"><span class="verb get">GET</span><span class="path">/api/providers/{id}/google/connect</span><span class="desc">Starts the OAuth consent redirect</span></div>
+        <div class="ep"><span class="verb get">GET</span><span class="path">/oauth/google/callback</span><span class="desc">—</span></div>
+        <div class="ep"><span class="verb delete">DELETE</span><span class="path">/api/providers/{id}/calendar</span><span class="desc">Disconnects Calendar</span></div>
+        <div class="ep"><span class="verb get">GET</span><span class="path">/api/providers/{id}/appointments</span><span class="desc">Recent-bookings feed</span></div>
+        <div class="ep"><span class="verb get">GET</span><span class="path">/api/providers/{id}/blocks</span><span class="desc">—</span></div>
+        <div class="ep"><span class="verb post">POST</span><span class="path">/api/providers/{id}/blocks</span><span class="desc">—</span></div>
+        <div class="ep"><span class="verb delete">DELETE</span><span class="path">/api/providers/{id}/blocks/{id}</span><span class="desc">—</span></div>
+        <div class="ep"><span class="verb get">GET</span><span class="path">/api/providers/{id}/pending-requests</span><span class="desc">SMS approval queue for this provider</span></div>
+        <div class="ep"><span class="verb delete">DELETE</span><span class="path">/api/providers/{id}/pending-requests/{id}</span><span class="desc">Dismiss (marks expired)</span></div>
+      </div>
+
+      <h4>Webhooks &amp; public pages</h4>
+      <div class="ep-group">
+        <div class="ep"><span class="verb post">POST</span><span class="path">/webhooks/twilio/sms</span><span class="desc">Provider's YES/NO reply — resolves and books</span></div>
+        <div class="ep"><span class="verb post">POST</span><span class="path">/mock-api/lab-status</span><span class="desc">Demo third-party API for testing custom skills, Basic auth</span></div>
+        <div class="ep"><span class="verb get">GET</span><span class="path">/privacy</span><span class="desc">Required for A2P 10DLC campaign review</span></div>
+        <div class="ep"><span class="verb get">GET</span><span class="path">/terms</span><span class="desc">—</span></div>
+      </div>
+    </section>
+
+    <section id="console">
+      <h2><span class="num">08</span> Console</h2>
+      <div class="grid2">
+        <div class="panel"><h4 style="margin-top:0;">Inbox</h4><p style="font-size:13.5px;">Every call, transcript and action trail, a "needs a human" filter, raw tool-args trace toggle.</p></div>
+        <div class="panel"><h4 style="margin-top:0;">Agents</h4><p style="font-size:13.5px;">Booking rules, Prompts (versioned), Agent Studio (build agents/skills, view handoffs).</p></div>
+        <div class="panel"><h4 style="margin-top:0;">Providers</h4><p style="font-size:13.5px;">Roster, Calendar connect, mobile phone, availability overrides, recent bookings, SMS approval requests.</p></div>
+        <div class="panel"><h4 style="margin-top:0;">Test Call</h4><p style="font-size:13.5px;">Browser mic → LiveKit room, live transcript polling independent of connection-state flicker.</p></div>
+      </div>
+      <p style="font-size:13px;color:var(--muted);">All four screens stay mounted (<code>hidden</code>, not conditional render) so switching tabs never tears down a live Test Call connection.</p>
+    </section>
+
+    <section id="files">
+      <h2><span class="num">09</span> File map</h2>
+      <div class="tree">
+<div><span class="d">agent/</span> <span class="c"># Python 3.12 — the LiveKit worker</span></div>
+<div>&nbsp;&nbsp;<span class="file">agent.py</span> <span class="c"># entrypoint: session, turn_handling, hangup-on-end</span></div>
+<div>&nbsp;&nbsp;<span class="file">dental_agent.py</span> <span class="c"># FrontDeskAgent, SchedulerAgent, EmergencyTransferAgent, DynamicAgent</span></div>
+<div>&nbsp;&nbsp;<span class="file">agent_catalog.py</span> <span class="c"># hand-maintained catalog for Agent Studio (pure stdlib)</span></div>
+<div>&nbsp;&nbsp;<span class="file">custom_skills.py</span> <span class="c"># webhook → RawFunctionTool, SSRF guard</span></div>
+<div>&nbsp;&nbsp;<span class="file">triage.py</span> <span class="c"># EMERGENT keyword rules + Claude fallback</span></div>
+<div>&nbsp;&nbsp;<span class="file">gcal.py</span> <span class="c"># Google OAuth + Calendar event creation, pure stdlib</span></div>
+<div>&nbsp;&nbsp;<span class="file">sms.py</span> <span class="c"># Twilio send, pure stdlib</span></div>
+<div>&nbsp;&nbsp;<span class="file">store.py</span> <span class="c"># schema, migrations, every DB query — shared with server/</span></div>
+<div style="margin-top:8px;"><span class="d">server/</span> <span class="c"># Python 3.9 — FastAPI</span></div>
+<div>&nbsp;&nbsp;<span class="file">main.py</span> <span class="c"># every route in §07, imports agent/*.py across the venv boundary</span></div>
+<div style="margin-top:8px;"><span class="d">console/src/</span> <span class="c"># React + Vite</span></div>
+<div>&nbsp;&nbsp;<span class="d">screens/</span> <span class="file">Inbox.jsx · Agents.jsx · Providers.jsx · TestCall.jsx · Console.jsx</span></div>
+<div>&nbsp;&nbsp;<span class="file">api.js · time.js · theme.js</span></div>
+<div style="margin-top:8px;"><span class="file">start.sh</span> <span class="c"># backgrounds the agent, foregrounds uvicorn, one container</span></div>
+<div><span class="file">render.yaml</span> <span class="c"># service, disk, env var declarations</span></div>
+      </div>
+    </section>
+
+    <section id="deployment">
+      <h2><span class="num">10</span> Deployment</h2>
+      <p class="lede">One Render Standard-plan web service (2 GB — the free tier OOM-crash-loops
+      under livekit-agents), a persistent disk at <code class="path">/var/data</code> so
+      <code>squawkvoice.db</code> survives redeploys, and a console built locally and committed as
+      static output since Render's Python runtime has no Node toolchain.</p>
+
+      <table class="kv">
+        <tr><td>LIVEKIT_URL / API_KEY / API_SECRET</td><td>LiveKit Cloud project</td></tr>
+        <tr><td>ANTHROPIC_API_KEY</td><td>direct Claude access — not routed through LiveKit Inference</td></tr>
+        <tr><td>GOOGLE_OAUTH_CLIENT_ID / SECRET</td><td>per-provider Calendar connect flow</td></tr>
+        <tr><td>TWILIO_ACCOUNT_SID / AUTH_TOKEN / FROM_NUMBER</td><td>SMS approval + confirmations</td></tr>
+        <tr><td>DATA_DIR</td><td><code>/var/data</code> — store.py falls back to its own folder when unset (local dev)</td></tr>
+      </table>
+
+      <div class="callout" style="margin-top:16px;"><span class="t">Changing an env var doesn't restart the process</span>Render's restart endpoint reuses the running container's existing environment — only a fresh deploy actually re-injects updated secrets. A credential swap needs a real redeploy, not just a restart.</div>
+    </section>
+
+    <section id="open-issues">
+      <h2><span class="num">11</span> Open issues</h2>
+
+      <div class="issue">
+        <div class="top"><span class="status blocked">Blocked — vendor-side</span><h4>PSTN inbound calls still fail</h4></div>
+        <p>The purchased number, its SIP dispatch rule, and the worker's <code>agent_name</code>
+        all check out correctly on our side (confirmed repeatedly via <code>lk sip dispatch
+        list</code> / <code>lk number get</code>), but LiveKit's real-time call evaluation still
+        rejects with "No SIP Dispatch Rules defined." Escalated to LiveKit support with the full
+        trace; their own read is that the admin API and the live evaluation path may be reading
+        from two different stores.</p>
+      </div>
+
+      <div class="issue">
+        <div class="top"><span class="status pending">Pending review</span><h4>A2P 10DLC campaign resubmission</h4></div>
+        <p>First submission was rejected (Twilio error 30896 — insufficient opt-in evidence). Fixed
+        by hosting <code class="path">/privacy</code> and <code class="path">/terms</code> and
+        making the scheduler's consent line actually spoken before it asks for a mobile number;
+        resubmitted with a message_flow describing the real verbal opt-in. A second, already-verified
+        campaign on a separate (shared, permitted) Twilio account is wired in for testing in the meantime.</p>
+      </div>
+
+      <div class="issue">
+        <div class="top"><span class="status watch">Needs attention</span><h4>Shared Twilio Messaging Service webhook conflict</h4></div>
+        <p>The current <code>TWILIO_FROM_NUMBER</code> belongs to a Messaging Service shared with
+        other unrelated projects. The service's own <code>inbound_request_url</code> (someone
+        else's endpoint) overrides any webhook set on the individual number
+        (<code>use_inbound_webhook_on_number: false</code>), so provider SMS replies may not reach
+        <code class="path">/webhooks/twilio/sms</code> until this is resolved with whoever owns the
+        shared service.</p>
+      </div>
+
+      <div class="issue">
+        <div class="top"><span class="status watch">No auth</span><h4>Console and API are fully open</h4></div>
+        <p>No login gates the console or any <code class="path">/api/*</code> route — anyone with
+        the URL can view every transcript (including mock patient PII) and edit prompts, booking
+        rules, or providers. Acceptable for the current testing phase; not for wider sharing.</p>
+      </div>
+    </section>
+
+    <footer class="doc-footer">
+      SquawkVoice Dental is a scoped-down prototype of a fuller PRD — one location, a mock PMS
+      standing in for Open Dental, LiveKit + Anthropic + Twilio + Google Calendar as the only
+      external vendors. This page is maintained alongside the codebase; update it here rather than
+      letting it drift from what's actually deployed.
+    </footer>
+  </main>
+</div>
+</body>
+</html>

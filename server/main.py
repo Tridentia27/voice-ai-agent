@@ -676,6 +676,15 @@ reach this service.</p>
 </body></html>"""
 
 
+# ─── design doc (a real, publicly shareable page — no Claude.ai artifact-sharing restriction) ──
+_DESIGN_DOC_PATH = Path(__file__).resolve().parent / "design_doc.html"
+
+
+@app.get("/design-doc", response_class=HTMLResponse)
+def design_doc():
+    return _DESIGN_DOC_PATH.read_text()
+
+
 # Bare-bones test client (no console needed), kept for quick debugging.
 app.mount("/legacy", StaticFiles(directory="static", html=True), name="legacy")
 
