@@ -21,6 +21,7 @@ from livekit.agents import Agent, RunContext, function_tool
 from livekit.agents.llm import ToolError
 
 import custom_skills
+import email_notify
 import gcal
 import sms
 import store
@@ -250,7 +251,9 @@ class FrontDeskAgent(Agent):
         reschedule, cancel, or list appointments. Call this as soon as the caller wants to do any
         of those things."""
         self.shared.current_agent = "scheduler"
-        return SchedulerAgent(self.shared, chat_ctx=self.chat_ctx), "Sure, let me pull that up."
+        # No message here — SchedulerAgent.on_enter() speaks a guaranteed greeting itself, so
+        # returning one here too would just double it up.
+        return SchedulerAgent(self.shared, chat_ctx=self.chat_ctx), None
 
     @function_tool()
     async def transfer_to_human(
@@ -305,6 +308,24 @@ class SchedulerAgent(Agent):
         self.shared = shared
         self.shared.current_agent = "scheduler"
 
+    async def on_enter(self) -> None:
+        """A guaranteed, LLM-independent greeting the instant this handoff lands. Every other
+        handoff relies on the new agent's own next LLM turn to speak first — here that meant the
+        caller heard nothing until that generation finished, which could take a while (or, on an
+        Anthropic hiccup, long enough to read as the call having silently dropped) right after
+        the front desk's "let me pull that up." session.say() doesn't wait on the LLM at all, so
+        the caller always hears this before anything else."""
+        await self.session.say(
+            "Sure — let me pull up our scheduling system and get this booking started.",
+            allow_interruptions=True,
+        )
+        self.session.generate_reply(
+            instructions=(
+                "Continue the booking: ask whatever's needed next (e.g. name and date of birth, "
+                "if not already known) to look up or create the patient."
+            )
+        )
+
     @function_tool()
     async def lookup_patient(
         self, context: RunContext, first_name: str, last_name: str, date_of_birth: str
@@ -341,7 +362,9 @@ class SchedulerAgent(Agent):
         insurance_carrier: Optional[str] = None,
     ) -> str:
         """Create a new patient record. Only call after the caller confirmed the spelling of their
-        last name and their phone number.
+        last name and their phone number. If a record with the same name and date of birth
+        already exists, no duplicate is created — you'll be told to let the caller know they're
+        already on file.
 
         Args:
             first_name: Patient's first name.
@@ -351,8 +374,22 @@ class SchedulerAgent(Agent):
             email: Patient's email address, if given.
             insurance_carrier: Patient's insurance carrier, if given.
         """
-        patient_id = store.create_patient(first_name, last_name, date_of_birth, mobile_phone, email, insurance_carrier)
+        result = store.create_patient(first_name, last_name, date_of_birth, mobile_phone, email, insurance_carrier)
+        patient_id = result["patient_id"]
         self.shared.matched_patient_id = patient_id
+        if not result["created"]:
+            _record(
+                self.shared,
+                "create_patient",
+                {"first_name": first_name, "last_name": last_name},
+                "ok",
+                f"Already on file as patient #{patient_id} ({first_name} {last_name}) — no duplicate created",
+            )
+            return (
+                f"A record already exists for {first_name} {last_name} with that date of birth "
+                f"(#{patient_id}) — no new record was created. Tell the caller their information "
+                "is already on file and continue with booking."
+            )
         _record(
             self.shared,
             "create_patient",
@@ -561,19 +598,23 @@ class SchedulerAgent(Agent):
         )
 
     def _notify_patient_booked(self, booking: dict) -> None:
-        """Best-effort text to the patient confirming an instant booking — never lets a texting
-        failure break the booking itself."""
+        """Best-effort text and (if they gave one) email to the patient confirming an instant
+        booking — never lets a notification failure break the booking itself."""
         patient = store.get_patient(self.shared.matched_patient_id)
-        if not patient or not patient.get("mobile_phone"):
+        if not patient:
             return
         when = _fmt_dt(datetime.fromisoformat(booking["start_at"]))
-        try:
-            sms.send_sms(
-                patient["mobile_phone"],
-                f"Your {booking['appt_type_name']} appointment with {booking['provider_name']} is confirmed for {when}.",
-            )
-        except sms.SmsSendError as e:
-            _record(self.shared, "book_appointment", {}, "error", f"Patient confirmation SMS failed: {e}")
+        message = f"Your {booking['appt_type_name']} appointment with {booking['provider_name']} is confirmed for {when}."
+        if patient.get("mobile_phone"):
+            try:
+                sms.send_sms(patient["mobile_phone"], message)
+            except sms.SmsSendError as e:
+                _record(self.shared, "book_appointment", {}, "error", f"Patient confirmation SMS failed: {e}")
+        if patient.get("email"):
+            try:
+                email_notify.send_email(patient["email"], "Your appointment is confirmed — SquawkVoice Dental", message)
+            except email_notify.EmailSendError as e:
+                _record(self.shared, "book_appointment", {}, "error", f"Patient confirmation email failed: {e}")
 
     def _add_to_provider_calendar(self, booking: dict) -> None:
         """Best-effort: if the assigned provider has connected a Google Calendar, add the

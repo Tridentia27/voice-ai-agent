@@ -22,6 +22,7 @@ load_dotenv()
 # of queries, no duplicated database code between the two processes.
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "agent"))
 import agent_catalog  # noqa: E402
+import email_notify  # noqa: E402
 import gcal  # noqa: E402
 import sms  # noqa: E402
 import store  # noqa: E402
@@ -437,6 +438,15 @@ def _safe_sms(to: str, body: str) -> None:
         pass
 
 
+def _safe_email(to: str, subject: str, body: str) -> None:
+    """Same "notification failure is never fatal" rule as _safe_sms, for the patient's email
+    confirmation — a provider tapping Confirm/Decline should never 500 because SMTP hiccuped."""
+    try:
+        email_notify.send_email(to, subject, body)
+    except email_notify.EmailSendError:
+        pass
+
+
 _SMS_REPLY_WITH_CODE_RE = re.compile(r"^\s*(yes|no)\s+(\d{3,6})\s*$", re.IGNORECASE)
 _SMS_REPLY_BARE_RE = re.compile(r"^\s*(yes|no)\s*[.!]?\s*$", re.IGNORECASE)
 
@@ -455,16 +465,19 @@ def _apply_decision(pending: dict, provider: dict, decision: str) -> dict:
     patient = store.get_patient(pending["patient_id"])
     patient_name = f"{patient['first_name']} {patient['last_name']}" if patient else "the patient"
     patient_mobile = patient.get("mobile_phone") if patient else None
+    patient_email = patient.get("email") if patient else None
 
     if decision == "NO":
         store.resolve_pending_request(pending["id"], "declined")
         store.flag_needs_human(pending["conversation_id"])
+        decline_msg = (
+            "We weren't able to confirm that appointment time — someone from the practice will call "
+            "you to find another slot."
+        )
         if patient_mobile:
-            _safe_sms(
-                patient_mobile,
-                "We weren't able to confirm that appointment time — someone from the practice will call "
-                "you to find another slot.",
-            )
+            _safe_sms(patient_mobile, decline_msg)
+        if patient_email:
+            _safe_email(patient_email, "About your appointment request — SquawkVoice Dental", decline_msg)
         return {"outcome": "declined", "patient_name": patient_name}
 
     try:
@@ -478,11 +491,11 @@ def _apply_decision(pending: dict, provider: dict, decision: str) -> dict:
     except store.SlotTaken:
         store.resolve_pending_request(pending["id"], "slot_taken")
         store.flag_needs_human(pending["conversation_id"])
+        taken_msg = "That time is no longer available — someone from the practice will call you to find another slot."
         if patient_mobile:
-            _safe_sms(
-                patient_mobile,
-                "That time is no longer available — someone from the practice will call you to find another slot.",
-            )
+            _safe_sms(patient_mobile, taken_msg)
+        if patient_email:
+            _safe_email(patient_email, "About your appointment request — SquawkVoice Dental", taken_msg)
         return {"outcome": "slot_taken", "patient_name": patient_name}
 
     store.resolve_pending_request(pending["id"], "confirmed")
@@ -499,8 +512,11 @@ def _apply_decision(pending: dict, provider: dict, decision: str) -> dict:
         except Exception:
             pass  # best-effort, same as the agent's own calendar-add path never blocks the booking
     when = _fmt_when(result["start_at"])
+    confirm_msg = f"Your {result['appt_type_name']} appointment with {result['provider_name']} is confirmed for {when}."
     if patient_mobile:
-        _safe_sms(patient_mobile, f"Your {result['appt_type_name']} appointment with {result['provider_name']} is confirmed for {when}.")
+        _safe_sms(patient_mobile, confirm_msg)
+    if patient_email:
+        _safe_email(patient_email, "Your appointment is confirmed — SquawkVoice Dental", confirm_msg)
     return {
         "outcome": "confirmed",
         "patient_name": patient_name,

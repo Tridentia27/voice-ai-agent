@@ -382,14 +382,22 @@ def create_patient(
     mobile_phone: str,
     email: str | None = None,
     insurance_carrier: str | None = None,
-) -> int:
+) -> dict:
+    """Creates a new patient — unless one with the same name and date of birth is already on
+    file, in which case that existing record is reused rather than creating a duplicate. This
+    matters because a returning caller re-giving their details (or a model that skips
+    lookup_patient) would otherwise get a brand-new patient id every call instead of being
+    recognized as the same person."""
+    existing = find_patients(first_name, last_name, date_of_birth)
+    if len(existing) == 1:
+        return {"patient_id": existing[0].id, "created": False}
     with _conn() as c:
         cur = c.execute(
             "INSERT INTO patients (first_name, last_name, date_of_birth, mobile_phone, email, insurance_carrier) "
             "VALUES (?, ?, ?, ?, ?, ?)",
             (first_name, last_name, date_of_birth, mobile_phone, email, insurance_carrier),
         )
-        return cur.lastrowid
+        return {"patient_id": cur.lastrowid, "created": True}
 
 
 # ─── appointment types / availability ──────────────────────────────────────
