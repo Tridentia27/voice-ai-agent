@@ -1,7 +1,9 @@
+import asyncio
 import logging
 
 from dotenv import load_dotenv
 from livekit.agents import AgentSession, ChatMessage, JobContext, WorkerOptions, cli, inference
+from livekit.agents.voice.events import LLMError
 from livekit.plugins import anthropic, silero
 
 import store
@@ -73,6 +75,39 @@ async def entrypoint(ctx: JobContext):
             return
         speaker = "caller" if event.item.role == "user" else "agent"
         store.add_turn(conversation_id, speaker, event.item.text_content or "", shared.current_agent)
+
+    # A transient network issue between our host and Anthropic (seen intermittently — e.g. a
+    # documented "elevated latency for US Midwest traffic" incident) makes the LLM call time out.
+    # The framework retries on its own; LLMError.recoverable is False only once it's truly given
+    # up. Before this hook, that meant total silence for the rest of the call — the caller had no
+    # way to know anything was wrong. Speak a fixed apology (no LLM needed) and end the call
+    # cleanly instead of leaving them talking to nothing.
+    llm_exhausted = False
+
+    @session.on("error")
+    def _on_error(event):
+        nonlocal llm_exhausted
+        if not (isinstance(event.error, LLMError) and not event.error.recoverable) or llm_exhausted:
+            return
+        llm_exhausted = True
+        asyncio.create_task(_on_llm_exhausted())
+
+    async def _on_llm_exhausted():
+        if store.conversation_outcome(conversation_id) is not None:
+            return
+        try:
+            await session.say(
+                "I'm sorry, I'm having trouble connecting to our system right now. Please try "
+                "calling back in a few minutes, or we'll have someone follow up with you.",
+                allow_interruptions=False,
+            )
+        except Exception:
+            logger.warning("failed to speak the LLM-exhausted fallback", exc_info=True)
+        store.flag_needs_human(conversation_id)
+        store.end_conversation(
+            conversation_id, "callback", "Technical issue reaching the AI service — flagged for a callback."
+        )
+        await shared.on_ended()
 
     await session.start(agent=FrontDeskAgent(shared), room=ctx.room)
     await session.generate_reply(instructions="Greet the caller briefly and ask how you can help.")
