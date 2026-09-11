@@ -12,6 +12,7 @@ EmergencyTransferAgent — reached only via a deterministic handoff when triage 
 from __future__ import annotations
 
 import asyncio
+import os
 import re
 from datetime import date, datetime
 from typing import Awaitable, Callable, Literal, Optional
@@ -24,6 +25,10 @@ import gcal
 import sms
 import store
 import triage
+
+# Where the provider-approval SMS points a tap-to-confirm link — separate process from the
+# server, so it doesn't know its own public URL otherwise.
+PUBLIC_BASE_URL = os.environ.get("PUBLIC_BASE_URL", "http://localhost:8000")
 
 BUILT_IN_DISPLAY_NAMES = {
     "front_desk": "Front Desk agent",
@@ -510,8 +515,9 @@ class SchedulerAgent(Agent):
 
     def _request_provider_approval(self, slot_id: str, appointment_type: str, appt_type, note: str) -> str:
         """For appointment types the agent can't book on its own: text the assigned provider a
-        short approval request, and leave the actual booking to their reply (handled by the
-        server's Twilio webhook, since that arrives outside any live call)."""
+        tap-to-confirm link, and leave the actual booking to whichever button they press on the
+        server's /confirm page — a plain HTTPS request we fully control, unlike relying on an SMS
+        provider actually routing their reply back to us."""
         provider_id, start_at, _ = store.parse_slot_id(slot_id, appointment_type)
         provider = store.get_provider(provider_id)
         if not provider:
@@ -531,11 +537,12 @@ class SchedulerAgent(Agent):
             self.shared.conversation_id, self.shared.matched_patient_id, provider_id, appointment_type, slot_id, note
         )
         when = _fmt_dt(start_at)
+        confirm_url = f"{PUBLIC_BASE_URL}/confirm/{pending['short_code']}"
         try:
             sms.send_sms(
                 provider["mobile_phone"],
                 f"SquawkVoice: {patient_name} wants a {appt_type['name']}, {when}. "
-                f"Reply YES {pending['short_code']} to confirm, NO {pending['short_code']} to decline.",
+                f"Confirm or decline: {confirm_url}",
             )
         except sms.SmsSendError as e:
             _record(self.shared, "book_appointment", {"slot_id": slot_id}, "error", f"SMS to provider failed: {e}")

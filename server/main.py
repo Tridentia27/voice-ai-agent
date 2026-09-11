@@ -445,11 +445,76 @@ def _twiml_empty() -> PlainTextResponse:
     return PlainTextResponse("<Response></Response>", media_type="application/xml")
 
 
+def _apply_decision(pending: dict, provider: dict, decision: str) -> dict:
+    """Resolves a pending request given a YES/NO decision — shared by both ways a provider can
+    respond: the Twilio SMS webhook (if their carrier/account actually routes the reply back to
+    us) and the tap-to-confirm link (a plain HTTPS request we fully control, added after the
+    former proved unreliable on a shared Twilio account). Texts the patient the outcome either
+    way; never touches the caller-facing message itself, since the two paths word that
+    differently (an SMS reply vs. a web page)."""
+    patient = store.get_patient(pending["patient_id"])
+    patient_name = f"{patient['first_name']} {patient['last_name']}" if patient else "the patient"
+    patient_mobile = patient.get("mobile_phone") if patient else None
+
+    if decision == "NO":
+        store.resolve_pending_request(pending["id"], "declined")
+        store.flag_needs_human(pending["conversation_id"])
+        if patient_mobile:
+            _safe_sms(
+                patient_mobile,
+                "We weren't able to confirm that appointment time — someone from the practice will call "
+                "you to find another slot.",
+            )
+        return {"outcome": "declined", "patient_name": patient_name}
+
+    try:
+        result = store.book_appointment(
+            pending["patient_id"],
+            pending["slot_id"],
+            pending["appt_type_code"],
+            pending.get("note") or "",
+            bypass_agent_gate=True,
+        )
+    except store.SlotTaken:
+        store.resolve_pending_request(pending["id"], "slot_taken")
+        store.flag_needs_human(pending["conversation_id"])
+        if patient_mobile:
+            _safe_sms(
+                patient_mobile,
+                "That time is no longer available — someone from the practice will call you to find another slot.",
+            )
+        return {"outcome": "slot_taken", "patient_name": patient_name}
+
+    store.resolve_pending_request(pending["id"], "confirmed")
+    if provider.get("google_refresh_token"):
+        try:
+            gcal.create_event(
+                refresh_token=provider["google_refresh_token"],
+                summary=f"{result['appt_type_name']} — {patient_name}",
+                description=f"Booked via SquawkVoice Dental (provider-approved). Appointment #{result['appointment_id']}.",
+                location="Meridian Dental Brookline",
+                start_iso=result["start_at"],
+                end_iso=result["end_at"],
+            )
+        except Exception:
+            pass  # best-effort, same as the agent's own calendar-add path never blocks the booking
+    when = _fmt_when(result["start_at"])
+    if patient_mobile:
+        _safe_sms(patient_mobile, f"Your {result['appt_type_name']} appointment with {result['provider_name']} is confirmed for {when}.")
+    return {
+        "outcome": "confirmed",
+        "patient_name": patient_name,
+        "appt_type_name": result["appt_type_name"],
+        "provider_name": result["provider_name"],
+        "when": when,
+    }
+
+
 @app.post("/webhooks/twilio/sms")
 async def twilio_sms_webhook(request: Request):
-    """A provider's reply to an SMS appointment-approval request (see book_appointment's
-    _request_provider_approval in dental_agent.py). Arrives here rather than through the agent
-    because the provider isn't on a LiveKit call — this is a plain HTTP callback from Twilio."""
+    """A provider's reply to an SMS appointment-approval request. Kept working in case a given
+    Twilio account/carrier does route the reply back to us, but the SMS itself now points at
+    /confirm instead of asking for a reply — see _request_provider_approval in dental_agent.py."""
     form = await request.form()
     body = (form.get("Body") or "").strip()
     from_number = form.get("From") or ""
@@ -495,59 +560,97 @@ async def twilio_sms_webhook(request: Request):
         _safe_sms(from_number, f"Request {short_code} is no longer pending — no action taken.")
         return _twiml_empty()
 
-    patient = store.get_patient(pending["patient_id"])
-    patient_name = f"{patient['first_name']} {patient['last_name']}" if patient else "the patient"
-    patient_mobile = patient.get("mobile_phone") if patient else None
-
-    if decision == "NO":
-        store.resolve_pending_request(pending["id"], "declined")
-        store.flag_needs_human(pending["conversation_id"])
+    outcome = _apply_decision(pending, provider, decision)
+    if outcome["outcome"] == "declined":
         _safe_sms(from_number, f"Got it — request {short_code} declined.")
-        if patient_mobile:
-            _safe_sms(
-                patient_mobile,
-                "We weren't able to confirm that appointment time — someone from the practice will call "
-                "you to find another slot.",
-            )
-        return _twiml_empty()
-
-    try:
-        result = store.book_appointment(
-            pending["patient_id"],
-            pending["slot_id"],
-            pending["appt_type_code"],
-            pending.get("note") or "",
-            bypass_agent_gate=True,
-        )
-    except store.SlotTaken:
-        store.resolve_pending_request(pending["id"], "slot_taken")
-        store.flag_needs_human(pending["conversation_id"])
-        _safe_sms(from_number, f"That slot's been taken since we asked — please call the practice about {patient_name}.")
-        if patient_mobile:
-            _safe_sms(
-                patient_mobile,
-                "That time is no longer available — someone from the practice will call you to find another slot.",
-            )
-        return _twiml_empty()
-
-    store.resolve_pending_request(pending["id"], "confirmed")
-    if provider.get("google_refresh_token"):
-        try:
-            gcal.create_event(
-                refresh_token=provider["google_refresh_token"],
-                summary=f"{result['appt_type_name']} — {patient_name}",
-                description=f"Booked via SquawkVoice Dental (provider-approved). Appointment #{result['appointment_id']}.",
-                location="Meridian Dental Brookline",
-                start_iso=result["start_at"],
-                end_iso=result["end_at"],
-            )
-        except Exception:
-            pass  # best-effort, same as the agent's own calendar-add path never blocks the booking
-    when = _fmt_when(result["start_at"])
-    _safe_sms(from_number, f"Booked — {patient_name}, {result['appt_type_name']}, {when}.")
-    if patient_mobile:
-        _safe_sms(patient_mobile, f"Your {result['appt_type_name']} appointment with {result['provider_name']} is confirmed for {when}.")
+    elif outcome["outcome"] == "slot_taken":
+        _safe_sms(from_number, f"That slot's been taken since we asked — please call the practice about {outcome['patient_name']}.")
+    else:
+        _safe_sms(from_number, f"Booked — {outcome['patient_name']}, {outcome['appt_type_name']}, {outcome['when']}.")
     return _twiml_empty()
+
+
+_CONFIRM_PAGE_STYLE = """
+  body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif;
+         max-width: 420px; margin: 60px auto; padding: 0 24px; color: #1a2421; line-height: 1.5;
+         text-align: center; }
+  .card { border: 1px solid #E1E6E3; border-radius: 14px; padding: 28px 24px; }
+  h1 { font-size: 1.25rem; margin: 0 0 6px; }
+  .detail { color: #5B6B65; font-size: 0.95rem; margin-bottom: 22px; }
+  form { display: inline-block; width: 100%; }
+  button { width: 100%; font-size: 1rem; font-weight: 600; padding: 14px; border-radius: 10px;
+           border: none; margin-top: 10px; cursor: pointer; }
+  .confirm { background: #0F6D5C; color: #fff; }
+  .decline { background: #F3F0EE; color: #6b4038; border: 1px solid #E8CFCC; }
+  .result { font-size: 1.05rem; margin-top: 4px; }
+"""
+
+
+def _confirm_page(body_html: str) -> HTMLResponse:
+    return HTMLResponse(f"""<!doctype html><html><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>SquawkVoice Dental</title><style>{_CONFIRM_PAGE_STYLE}</style></head>
+<body><div class="card">{body_html}</div></body></html>""")
+
+
+def _pending_summary(pending: dict) -> tuple[str, str, str]:
+    appt_type = store.get_appointment_type(pending["appt_type_code"])
+    patient = store.get_patient(pending["patient_id"])
+    patient_name = f"{patient['first_name']} {patient['last_name']}" if patient else "A patient"
+    _, start_at, _end_at = store.parse_slot_id(pending["slot_id"], pending["appt_type_code"])
+    when = _fmt_when(start_at.isoformat())
+    appt_name = appt_type["name"] if appt_type else pending["appt_type_code"]
+    return patient_name, appt_name, when
+
+
+@app.get("/confirm/{short_code}", response_class=HTMLResponse)
+def confirm_page(short_code: str):
+    pending = store.get_pending_request_by_code(short_code)
+    if pending is None:
+        return _confirm_page("<h1>Link not found</h1><p class='detail'>This confirmation link isn't valid.</p>")
+    if pending["status"] != "pending":
+        return _confirm_page(f"<h1>Already handled</h1><p class='detail'>This request is already <b>{pending['status']}</b> — no action needed.</p>")
+
+    patient_name, appt_name, when = _pending_summary(pending)
+    return _confirm_page(f"""
+        <h1>{appt_name}</h1>
+        <p class="detail">{patient_name} — {when}</p>
+        <form method="post" action="/confirm/{short_code}">
+          <input type="hidden" name="decision" value="YES">
+          <button type="submit" class="confirm">Confirm appointment</button>
+        </form>
+        <form method="post" action="/confirm/{short_code}">
+          <input type="hidden" name="decision" value="NO">
+          <button type="submit" class="decline">Decline</button>
+        </form>
+    """)
+
+
+@app.post("/confirm/{short_code}", response_class=HTMLResponse)
+async def confirm_submit(short_code: str, request: Request):
+    form = await request.form()
+    decision = (form.get("decision") or "").strip().upper()
+    if decision not in ("YES", "NO"):
+        return _confirm_page("<h1>Invalid request</h1>")
+
+    pending = store.get_pending_request_by_code(short_code)
+    if pending is None:
+        return _confirm_page("<h1>Link not found</h1><p class='detail'>This confirmation link isn't valid.</p>")
+    if pending["status"] != "pending":
+        return _confirm_page(f"<h1>Already handled</h1><p class='detail'>This request is already <b>{pending['status']}</b> — no action needed.</p>")
+
+    provider = store.get_provider(pending["provider_id"])
+    if not provider:
+        return _confirm_page("<h1>Something went wrong</h1><p class='detail'>That provider no longer exists.</p>")
+
+    outcome = _apply_decision(pending, provider, decision)
+    if outcome["outcome"] == "declined":
+        return _confirm_page(f"<h1>Declined</h1><p class='result'>Got it — {outcome['patient_name']}'s request has been declined. The practice will follow up with them.</p>")
+    if outcome["outcome"] == "slot_taken":
+        return _confirm_page(f"<h1>That slot's gone</h1><p class='result'>That time was taken since we asked — please call the practice about {outcome['patient_name']}.</p>")
+    return _confirm_page(
+        f"<h1>Booked ✓</h1><p class='result'>{outcome['patient_name']} — {outcome['appt_type_name']}<br>{outcome['when']}</p>"
+    )
 
 
 # ─── mock external API (for testing Agent Studio's webhook custom skills) ─────────────────────

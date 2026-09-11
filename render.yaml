@@ -34,3 +34,5 @@ services:
         sync: false
       - key: TWILIO_FROM_NUMBER
         sync: false
+      - key: PUBLIC_BASE_URL
+        value: https://squawkvoice-dental.onrender.com
