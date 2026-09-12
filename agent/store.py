@@ -146,7 +146,8 @@ CREATE TABLE IF NOT EXISTS appointments (
     end_at TEXT NOT NULL,
     status TEXT NOT NULL DEFAULT 'scheduled',
     note TEXT,
-    created_at TEXT
+    created_at TEXT,
+    reminded_at TEXT
 );
 
 -- A provider's own overrides to the default Mon-Fri business-hours schedule, set directly in the
@@ -290,6 +291,8 @@ def _migrate(c: sqlite3.Connection) -> None:
     appt_cols = {row["name"] for row in c.execute("PRAGMA table_info(appointments)")}
     if "created_at" not in appt_cols:
         c.execute("ALTER TABLE appointments ADD COLUMN created_at TEXT")
+    if "reminded_at" not in appt_cols:
+        c.execute("ALTER TABLE appointments ADD COLUMN reminded_at TEXT")
 
 
 def _seed(c: sqlite3.Connection) -> None:
@@ -631,6 +634,36 @@ def list_appointments(patient_id: int) -> list[dict]:
             (patient_id, now),
         ).fetchall()
     return [dict(r) for r in rows]
+
+
+def list_appointments_needing_reminder(within_hours: int = 24) -> list[dict]:
+    """Scheduled appointments starting within the next `within_hours` (and not already in the
+    past) that haven't been reminded yet — reminded_at is set the moment one goes out, so a
+    poller can call this repeatedly without re-texting the same appointment."""
+    now = practice_now()
+    cutoff = now + timedelta(hours=within_hours)
+    with _conn() as c:
+        rows = c.execute(
+            "SELECT a.id, a.start_at, a.appt_type_code, t.name AS appt_type_name, "
+            "p.name AS provider_name, pt.first_name, pt.last_name, pt.mobile_phone, pt.email "
+            "FROM appointments a "
+            "JOIN appointment_types t ON t.code = a.appt_type_code "
+            "JOIN providers p ON p.id = a.provider_id "
+            "JOIN patients pt ON pt.id = a.patient_id "
+            "WHERE a.status = 'scheduled' AND a.reminded_at IS NULL "
+            "AND a.start_at > ? AND a.start_at <= ? "
+            "ORDER BY a.start_at",
+            (now.isoformat(), cutoff.isoformat()),
+        ).fetchall()
+    return [dict(r) for r in rows]
+
+
+def mark_reminded(appointment_id: int) -> None:
+    with _conn() as c:
+        c.execute(
+            "UPDATE appointments SET reminded_at = ? WHERE id = ?",
+            (practice_now().isoformat(), appointment_id),
+        )
 
 
 # ─── insurance / fees (static demo tables) ─────────────────────────────────
