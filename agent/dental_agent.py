@@ -494,12 +494,19 @@ class SchedulerAgent(Agent):
             resolved = store.resolve_provider_name(provider_name)
             if resolved is None:
                 roster = store.list_providers()
-                names = ", ".join(f"{p['name']} ({p['credential']})" for p in roster) or "no providers on file"
+                # Specialization included, not just name/credential — so when a named provider
+                # genuinely isn't on staff, the model has what it needs to explain who actually
+                # handles this appointment type instead of just reporting a dead end.
+                names = (
+                    ", ".join(f"{p['name']} ({p['credential']}, {p['specialization'] or 'general'})" for p in roster)
+                    or "no providers on file"
+                )
                 _record(self.shared, "get_availability", args, "error", f"no provider matched '{provider_name}'")
                 raise ToolError(
-                    f"No provider on file matches \"{provider_name}\". The practice's providers are: "
-                    f"{names}. Confirm the correct name with the caller (ask them to spell it if unsure) "
-                    "and try again — don't tell the caller there's no availability."
+                    f"No provider on file matches \"{provider_name}\". The practice's full roster is: "
+                    f"{names}. Tell the caller that specific name isn't on staff here, then offer whichever "
+                    f"of these actually handles a {appt_type['name']} ({appt_type['provider_class']}) — don't "
+                    "just say there's no availability, and don't ask them to spell the wrong name again."
                 )
             if resolved["credential"] != appt_type["provider_class"]:
                 _record(
@@ -509,10 +516,17 @@ class SchedulerAgent(Agent):
                     "error",
                     f"{resolved['name']} is {resolved['credential']}, appointment needs {appt_type['provider_class']}",
                 )
+                roster = store.list_providers()
+                alt_names = ", ".join(
+                    f"{p['name']} ({p['specialization'] or 'general'})"
+                    for p in roster
+                    if p["credential"] == appt_type["provider_class"]
+                )
                 raise ToolError(
-                    f"{resolved['name']} is a {resolved['credential']} and doesn't handle this appointment "
-                    f"type — it requires a {appt_type['provider_class']}. Call list_providers or ask the "
-                    "caller if a different provider works, rather than saying there's no availability."
+                    f"{resolved['name']} is a {resolved['credential']} ({resolved['specialization'] or 'general'}) "
+                    f"and doesn't handle this appointment type — it requires a {appt_type['provider_class']}, e.g. "
+                    f"{alt_names or 'no one currently on staff'}. Tell the caller that and offer one of those, "
+                    "rather than saying there's no availability."
                 )
             provider_name = resolved["name"]
         slots = store.compute_slots(appointment_type, earliest, latest, normalized_tod, provider_name=provider_name)
