@@ -314,7 +314,7 @@ def _migrate(c: sqlite3.Connection) -> None:
 
 def _seed(c: sqlite3.Connection) -> None:
     c.execute(
-        "INSERT INTO providers (name, credential, specialization) VALUES ('Dr. Okafor', 'DDS', 'General Dentistry')"
+        "INSERT INTO providers (name, credential, specialization) VALUES ('Doctor Okafor', 'DDS', 'General Dentistry')"
     )
     c.execute(
         "INSERT INTO providers (name, credential, specialization) VALUES ('Kayla R.', 'RDH', 'Dental Hygiene')"
@@ -962,13 +962,24 @@ def resolve_provider_name(name: str) -> dict | None:
     return candidates[0] if len(candidates) == 1 else None
 
 
+_DR_ABBREV_RE = re.compile(r"^(dr)\.?\s+", re.IGNORECASE)
+
+
+def _normalize_provider_name(name: str) -> str:
+    """Expands a leading "Dr."/"Dr" abbreviation to "Doctor" — TTS reliably mispronounces the
+    abbreviation as "Drive" (the street-name reading), which is exactly what got reported from a
+    live call. Spelling it out at the source fixes it everywhere the name is used: spoken
+    responses, SMS, calendar events, console display — not just wherever it's spoken."""
+    return _DR_ABBREV_RE.sub("Doctor ", name, count=1)
+
+
 def create_provider(
     name: str, credential: str, specialization: str = "", email: str = "", mobile_phone: str = ""
 ) -> int:
     with _conn() as c:
         cur = c.execute(
             "INSERT INTO providers (name, credential, specialization, email, mobile_phone) VALUES (?, ?, ?, ?, ?)",
-            (name, credential, specialization or None, email or None, mobile_phone or None),
+            (_normalize_provider_name(name), credential, specialization or None, email or None, mobile_phone or None),
         )
         return cur.lastrowid
 
@@ -980,6 +991,8 @@ def update_provider(
     specialization: str | None = None,
     mobile_phone: str | None = None,
 ) -> None:
+    if name is not None:
+        name = _normalize_provider_name(name)
     fields, params = [], []
     for col, val in (
         ("name", name),
