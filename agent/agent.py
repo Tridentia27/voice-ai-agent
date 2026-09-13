@@ -110,7 +110,16 @@ async def entrypoint(ctx: JobContext):
         await shared.on_ended()
 
     await session.start(agent=FrontDeskAgent(shared), room=ctx.room)
-    await session.generate_reply(instructions="Greet the caller briefly and ask how you can help.")
+    # Fixed, not LLM-generated: this is the very first thing the caller hears, with no prior turn
+    # to recover in if it stalls. A generate_reply() here meant that when the Anthropic call for
+    # the greeting itself hit the network latency issue above, the caller got total silence and
+    # hung up before any retry (or the fallback, which only fires once retries are exhausted)
+    # ever got a chance — every one of a batch of test calls did exactly this. A plain session.say()
+    # doesn't touch the LLM at all, so the caller always hears something immediately.
+    await session.say(
+        "Thank you for calling Meridian Dental Brookline! Can I get your name, and how can I help you today?",
+        allow_interruptions=True,
+    )
 
     async def _on_shutdown():
         if store.conversation_outcome(conversation_id) is None:
