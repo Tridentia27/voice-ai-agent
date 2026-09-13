@@ -239,7 +239,11 @@ class FrontDeskAgent(Agent):
         Args:
             symptoms_description: The caller's description of their symptoms, in their own words.
         """
-        result = await _do_classify_urgency(self.shared, symptoms_description)
+        # classify_urgency makes a second, sequential Claude call when no deterministic rule
+        # fires — real added latency inside one turn. Left silent, that reads as the call having
+        # gone dead; this fills the gap instead of just waiting on it.
+        async with context.with_filler("Let me check on that.", delay=1.5):
+            result = await _do_classify_urgency(self.shared, symptoms_description)
         if result.level == "EMERGENT":
             self.shared.current_agent = "emergency_transfer"
             return EmergencyTransferAgent(self.shared, chat_ctx=self.chat_ctx), None
@@ -309,21 +313,17 @@ class SchedulerAgent(Agent):
         self.shared.current_agent = "scheduler"
 
     async def on_enter(self) -> None:
-        """A guaranteed, LLM-independent greeting the instant this handoff lands. Every other
-        handoff relies on the new agent's own next LLM turn to speak first — here that meant the
-        caller heard nothing until that generation finished, which could take a while (or, on an
-        Anthropic hiccup, long enough to read as the call having silently dropped) right after
-        the front desk's "let me pull that up." session.say() doesn't wait on the LLM at all, so
-        the caller always hears this before anything else."""
+        """A guaranteed, LLM-independent line the instant this handoff lands, that goes straight
+        into the next question instead of triggering a second LLM turn. An earlier version of
+        this called session.generate_reply() after the acknowledgment — with no specific
+        question to continue, the model would re-introduce itself instead of picking up where
+        the front desk left off, which is what caused the "repeated greeting" bug. session.say()
+        also doesn't wait on the LLM at all, so the caller always hears this immediately rather
+        than whenever the next generation happens to finish."""
         await self.session.say(
-            "Sure — let me pull up our scheduling system and get this booking started.",
+            "Sure — let me pull that up. Can I get your first and last name, and your date of "
+            "birth, to find your record?",
             allow_interruptions=True,
-        )
-        self.session.generate_reply(
-            instructions=(
-                "Continue the booking: ask whatever's needed next (e.g. name and date of birth, "
-                "if not already known) to look up or create the patient."
-            )
         )
 
     @function_tool()
@@ -527,30 +527,32 @@ class SchedulerAgent(Agent):
             raise ToolError(f"'{appointment_type}' isn't a real appointment type code. Check it and try again.")
 
         if not appt_type["agent_may_book"]:
-            return self._request_provider_approval(slot_id, appointment_type, appt_type, note)
+            async with context.with_filler("One moment, I'm getting that request sent over.", delay=1.5):
+                return await self._request_provider_approval(slot_id, appointment_type, appt_type, note)
 
-        try:
-            result = store.book_appointment(self.shared.matched_patient_id, slot_id, appointment_type, note)
-        except store.SlotTaken:
-            _record(self.shared, "book_appointment", {"slot_id": slot_id}, "error", "Slot taken")
-            raise ToolError("That slot was just taken. Apologise and call get_availability again for a new option.")
-        _record(
-            self.shared,
-            "book_appointment",
-            {"slot_id": slot_id, "appointment_type": appointment_type},
-            "ok",
-            f"Appointment #{result['appointment_id']}: {result['appt_type_name']} with "
-            f"{result['provider_name']} at {result['start_at']}",
-        )
-        self._add_to_provider_calendar(result)
-        self._notify_patient_booked(result)
+        async with context.with_filler("One moment, I'm getting that booked for you.", delay=1.5):
+            try:
+                result = store.book_appointment(self.shared.matched_patient_id, slot_id, appointment_type, note)
+            except store.SlotTaken:
+                _record(self.shared, "book_appointment", {"slot_id": slot_id}, "error", "Slot taken")
+                raise ToolError("That slot was just taken. Apologise and call get_availability again for a new option.")
+            _record(
+                self.shared,
+                "book_appointment",
+                {"slot_id": slot_id, "appointment_type": appointment_type},
+                "ok",
+                f"Appointment #{result['appointment_id']}: {result['appt_type_name']} with "
+                f"{result['provider_name']} at {result['start_at']}",
+            )
+            await self._add_to_provider_calendar(result)
+            await self._notify_patient_booked(result)
         return (
             f"Booked. Appointment #{result['appointment_id']} with {result['provider_name']} at "
             f"{_fmt_dt(datetime.fromisoformat(result['start_at']))}. A confirmation text will be sent "
             "if a mobile number is on file."
         )
 
-    def _request_provider_approval(self, slot_id: str, appointment_type: str, appt_type, note: str) -> str:
+    async def _request_provider_approval(self, slot_id: str, appointment_type: str, appt_type, note: str) -> str:
         """For appointment types the agent can't book on its own: text the assigned provider a
         tap-to-confirm link, and leave the actual booking to whichever button they press on the
         server's /confirm page — a plain HTTPS request we fully control, unlike relying on an SMS
@@ -576,7 +578,10 @@ class SchedulerAgent(Agent):
         when = _fmt_dt(start_at)
         confirm_url = f"{PUBLIC_BASE_URL}/confirm/{pending['short_code']}"
         try:
-            sms.send_sms(
+            # Blocking network I/O (Twilio over urllib) — run off the event loop so a slow send
+            # doesn't freeze audio for the whole call, not just this tool's own response.
+            await asyncio.to_thread(
+                sms.send_sms,
                 provider["mobile_phone"],
                 f"SquawkVoice: {patient_name} wants a {appt_type['name']}, {when}. "
                 f"Confirm or decline: {confirm_url}",
@@ -597,9 +602,11 @@ class SchedulerAgent(Agent):
             "number) once it's confirmed, usually the same day."
         )
 
-    def _notify_patient_booked(self, booking: dict) -> None:
+    async def _notify_patient_booked(self, booking: dict) -> None:
         """Best-effort text and (if they gave one) email to the patient confirming an instant
-        booking — never lets a notification failure break the booking itself."""
+        booking — never lets a notification failure break the booking itself. Both sends are
+        blocking network I/O, so they run off the event loop the same way the provider-approval
+        text does."""
         patient = store.get_patient(self.shared.matched_patient_id)
         if not patient:
             return
@@ -607,25 +614,30 @@ class SchedulerAgent(Agent):
         message = f"Your {booking['appt_type_name']} appointment with {booking['provider_name']} is confirmed for {when}."
         if patient.get("mobile_phone"):
             try:
-                sms.send_sms(patient["mobile_phone"], message)
+                await asyncio.to_thread(sms.send_sms, patient["mobile_phone"], message)
             except sms.SmsSendError as e:
                 _record(self.shared, "book_appointment", {}, "error", f"Patient confirmation SMS failed: {e}")
         if patient.get("email"):
             try:
-                email_notify.send_email(patient["email"], "Your appointment is confirmed — SquawkVoice Dental", message)
+                await asyncio.to_thread(
+                    email_notify.send_email, patient["email"], "Your appointment is confirmed — SquawkVoice Dental", message
+                )
             except email_notify.EmailSendError as e:
                 _record(self.shared, "book_appointment", {}, "error", f"Patient confirmation email failed: {e}")
 
-    def _add_to_provider_calendar(self, booking: dict) -> None:
+    async def _add_to_provider_calendar(self, booking: dict) -> None:
         """Best-effort: if the assigned provider has connected a Google Calendar, add the
-        appointment to it. Never lets a calendar failure break the booking itself."""
+        appointment to it. Never lets a calendar failure break the booking itself. gcal.create_event
+        does two sequential blocking HTTP calls (token refresh, then the event itself) — run off
+        the event loop for the same reason as the SMS sends above."""
         provider = store.get_provider(booking["provider_id"])
         if not provider or not provider["google_refresh_token"]:
             return
         patient = store.get_patient(self.shared.matched_patient_id)
         patient_name = f"{patient['first_name']} {patient['last_name']}" if patient else "Patient"
         try:
-            gcal.create_event(
+            await asyncio.to_thread(
+                gcal.create_event,
                 refresh_token=provider["google_refresh_token"],
                 summary=f"{booking['appt_type_name']} — {patient_name}",
                 description=f"Booked via SquawkVoice Dental. Appointment #{booking['appointment_id']}.",
@@ -718,7 +730,11 @@ class SchedulerAgent(Agent):
         Args:
             symptoms_description: The caller's description of their symptoms, in their own words.
         """
-        result = await _do_classify_urgency(self.shared, symptoms_description)
+        # classify_urgency makes a second, sequential Claude call when no deterministic rule
+        # fires — real added latency inside one turn. Left silent, that reads as the call having
+        # gone dead; this fills the gap instead of just waiting on it.
+        async with context.with_filler("Let me check on that.", delay=1.5):
+            result = await _do_classify_urgency(self.shared, symptoms_description)
         if result.level == "EMERGENT":
             self.shared.current_agent = "emergency_transfer"
             return EmergencyTransferAgent(self.shared, chat_ctx=self.chat_ctx), None

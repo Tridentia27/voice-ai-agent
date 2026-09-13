@@ -32,7 +32,10 @@ def _post_form(url: str, data: dict) -> dict:
     body = urllib.parse.urlencode(data).encode()
     req = urllib.request.Request(url, data=body, method="POST")
     req.add_header("Content-Type", "application/x-www-form-urlencoded")
-    with urllib.request.urlopen(req) as resp:
+    # Explicit timeout — this runs inside asyncio.to_thread from a live call (see
+    # dental_agent.py's _add_to_provider_calendar), so an unbounded default socket timeout would
+    # mean a stalled Google endpoint could tie up that thread far longer than the caller expects.
+    with urllib.request.urlopen(req, timeout=10) as resp:
         return json.loads(resp.read())
 
 
@@ -102,5 +105,5 @@ def create_event(
     req = urllib.request.Request(EVENTS_URL, data=body, method="POST")
     req.add_header("Content-Type", "application/json")
     req.add_header("Authorization", f"Bearer {access_token}")
-    with urllib.request.urlopen(req) as resp:
+    with urllib.request.urlopen(req, timeout=10) as resp:
         return json.loads(resp.read())
