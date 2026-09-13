@@ -116,9 +116,14 @@ async def entrypoint(ctx: JobContext):
     # hung up before any retry (or the fallback, which only fires once retries are exhausted)
     # ever got a chance — every one of a batch of test calls did exactly this. A plain session.say()
     # doesn't touch the LLM at all, so the caller always hears something immediately.
+    # allow_interruptions=False: production transcripts show spurious "caller" turns (e.g. "Okay.",
+    # "Good day.") logged within tens of milliseconds of this greeting starting — far too fast to
+    # be a real reply, almost certainly audio/echo noise at connection time being misread as
+    # speech. With interruptions allowed, that false positive cut the greeting short mid-sentence,
+    # which is what read as "rushed." The greeting is short enough to just always finish.
     await session.say(
         "Thank you for calling Meridian Dental Brookline! Can I get your name, and how can I help you today?",
-        allow_interruptions=True,
+        allow_interruptions=False,
     )
 
     async def _on_shutdown():
