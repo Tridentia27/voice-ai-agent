@@ -90,6 +90,9 @@ class SharedState:
     def __init__(self, conversation_id: str):
         self.conversation_id = conversation_id
         self.matched_patient_id: Optional[int] = None
+        # The person on the phone, not necessarily the patient (they might be booking for someone
+        # else) — captured by the front desk for a natural, personalized handoff greeting.
+        self.caller_name: Optional[str] = None
         self.current_agent = "front_desk"
         # Set by agent.py's entrypoint once the session/room exist — lets end_conversation
         # actually hang up (delete the room) instead of leaving the call connected until the
@@ -195,6 +198,19 @@ class FrontDeskAgent(Agent):
         )
         self.shared = shared
         self.shared.current_agent = "front_desk"
+
+    @function_tool()
+    async def record_caller_name(self, context: RunContext, first_name: str) -> str:
+        """Record the caller's first name for a natural, personalized handoff — this is who
+        you're speaking with, not necessarily who the appointment ends up being for. Call this
+        once, right after your greeting, as soon as the caller gives their name.
+
+        Args:
+            first_name: The caller's first name, as they said it.
+        """
+        self.shared.caller_name = first_name.strip()
+        _record(self.shared, "record_caller_name", {"first_name": first_name}, "ok", f"Caller: {first_name.strip()}")
+        return f"Got it, {first_name.strip()}."
 
     @function_tool()
     async def check_insurance_participation(self, context: RunContext, carrier_name: str) -> str:
@@ -319,12 +335,17 @@ class SchedulerAgent(Agent):
         question to continue, the model would re-introduce itself instead of picking up where
         the front desk left off, which is what caused the "repeated greeting" bug. session.say()
         also doesn't wait on the LLM at all, so the caller always hears this immediately rather
-        than whenever the next generation happens to finish."""
-        await self.session.say(
-            "Sure — let me pull that up. Can I get your first and last name, and your date of "
-            "birth, to find your record?",
-            allow_interruptions=True,
-        )
+        than whenever the next generation happens to finish.
+
+        Uses the caller's name if the front desk captured one, since by this point they may well
+        have given it — a plain "let me pull that up" the whole time reads as less natural once
+        that information already exists."""
+        name = self.shared.caller_name
+        if name:
+            greeting = f"Thanks, {name} — I can help get that appointment set up. Is this for you, or for someone else?"
+        else:
+            greeting = "Sure — let me pull that up. Is this appointment for you, or for someone else?"
+        await self.session.say(greeting, allow_interruptions=True)
 
     @function_tool()
     async def lookup_patient(
