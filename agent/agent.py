@@ -49,7 +49,11 @@ async def entrypoint(ctx: JobContext):
         # the live conversational path. turn_detection isn't set explicitly — AgentSession
         # auto-selects the installed turn-detector plugin (predicts end-of-turn from meaning +
         # acoustics, not just silence duration) over plain VAD when it's available.
-        llm=anthropic.LLM(model="claude-haiku-4-5-20251001"),
+        # caching="ephemeral": every turn otherwise resends the full system prompt, tool
+        # schemas, and growing chat history at full input price — a long call was paying
+        # standard-input rate ($1/MTok) for the same prefix over and over instead of the
+        # cached-read rate ($0.10/MTok) after the first turn writes it to cache.
+        llm=anthropic.LLM(model="claude-haiku-4-5-20251001", caching="ephemeral"),
         tts=inference.TTS(model="inworld/inworld-tts-2", voice="Ashley", language="en"),
         # turn_handling replaces the deprecated top-level allow_interruptions/
         # min_interruption_duration/min_endpointing_delay kwargs (removed in v2.0). "adaptive" mode
