@@ -336,6 +336,19 @@ def api_list_providers():
     return store.list_providers()
 
 
+@app.get("/api/admin/duplicate-patients")
+def api_find_duplicate_patients():
+    """Preview only — see what merge_duplicate_patients would do without doing it. Groups share
+    the same name (case-insensitive), phone, and email; same-name-different-contact-info records
+    are never included."""
+    return store.find_duplicate_patients()
+
+
+@app.post("/api/admin/merge-duplicate-patients")
+def api_merge_duplicate_patients():
+    return store.merge_duplicate_patients()
+
+
 class ProviderCreate(BaseModel):
     name: str
     credential: str  # "DDS" or "RDH" — must match an appointment_types.provider_class to be bookable

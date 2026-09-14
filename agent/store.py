@@ -461,6 +461,47 @@ def update_patient(
         c.execute(f"UPDATE patients SET {', '.join(fields)} WHERE id = ?", params)
 
 
+def find_duplicate_patients() -> list[dict]:
+    """Groups of patients that share the same name (case-insensitive) AND the same mobile_phone
+    AND the same email — deliberately narrow: a name match alone, or a name+phone match with a
+    missing/differing email, is NOT enough to call two records the same person, since that's
+    exactly the "different people, same name" case that must stay separate. Records missing a
+    phone or email are excluded entirely rather than grouped on NULL=NULL, since two blank
+    contact fields don't confirm two records are the same person either."""
+    with _conn() as c:
+        rows = c.execute(
+            "SELECT lower(first_name) AS fn, lower(last_name) AS ln, mobile_phone, email, "
+            "GROUP_CONCAT(id) AS ids, COUNT(*) AS cnt "
+            "FROM patients "
+            "WHERE mobile_phone IS NOT NULL AND mobile_phone != '' AND email IS NOT NULL AND email != '' "
+            "GROUP BY fn, ln, mobile_phone, email "
+            "HAVING cnt > 1"
+        ).fetchall()
+        groups = []
+        for r in rows:
+            ids = sorted(int(x) for x in r["ids"].split(","))
+            patients = [dict(c.execute("SELECT * FROM patients WHERE id = ?", (pid,)).fetchone()) for pid in ids]
+            groups.append({"keeper_id": ids[0], "duplicate_ids": ids[1:], "patients": patients})
+    return groups
+
+
+def merge_duplicate_patients() -> list[dict]:
+    """Executes find_duplicate_patients(): for each group, keeps the lowest (oldest) patient id
+    and repoints every appointment/pending_appointment_request from the duplicate ids onto it
+    before deleting the duplicates — those are the only two tables with a patient_id foreign key."""
+    groups = find_duplicate_patients()
+    with _conn() as c:
+        for g in groups:
+            keeper = g["keeper_id"]
+            for dup_id in g["duplicate_ids"]:
+                c.execute("UPDATE appointments SET patient_id = ? WHERE patient_id = ?", (keeper, dup_id))
+                c.execute(
+                    "UPDATE pending_appointment_requests SET patient_id = ? WHERE patient_id = ?", (keeper, dup_id)
+                )
+                c.execute("DELETE FROM patients WHERE id = ?", (dup_id,))
+    return groups
+
+
 def get_last_visit(patient_id: int) -> dict | None:
     """The most recent past appointment on file for this patient, if any — lets the scheduler
     recognize a returning caller's prior visit and ask naturally whether today's call is a
