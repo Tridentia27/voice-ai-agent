@@ -84,7 +84,13 @@ someone else, ask for that person's own full first and last name and date of bir
 reuse the caller's name for the patient. Either way, the mobile number and email you collect and
 put on file belong to whoever the appointment is actually for, since that's who confirmations and
 reminders go to.
-The first time you ask for that mobile number, say this first, then ask for the number:
+If lookup_patient finds them already on file, it tells you their number on file and, if there is
+one, their most recent past visit — follow that response's own instructions on confirming the
+number and raising the past visit naturally, rather than asking for a fresh number or ignoring
+their history. If they give you a different number than what's on file, call
+update_patient_contact_info rather than treating them as a new patient.
+The first time you ask for a mobile number from scratch (a new patient, or one not found on
+file), say this first, then ask for the number:
 "We may text you appointment confirmations and reminders — message frequency varies, message and
 data rates may apply, and you can reply STOP at any time to opt out." Say it naturally, not read
 like a legal disclaimer, but say all of it.
@@ -418,6 +424,45 @@ def create_patient(
             (first_name, last_name, date_of_birth, mobile_phone, email, insurance_carrier),
         )
         return {"patient_id": cur.lastrowid, "created": True}
+
+
+def update_patient(
+    patient_id: int,
+    mobile_phone: str | None = None,
+    email: str | None = None,
+    insurance_carrier: str | None = None,
+) -> None:
+    """Updates a returning patient's contact info on their existing record — used when a caller
+    confirms their number/email has changed, instead of that change ever creating a new patient
+    record (create_patient already prevents duplicates by name+DOB, but this keeps the one
+    record itself current)."""
+    fields, params = [], []
+    for col, val in (("mobile_phone", mobile_phone), ("email", email), ("insurance_carrier", insurance_carrier)):
+        if val is not None:
+            fields.append(f"{col} = ?")
+            params.append(val)
+    if not fields:
+        return
+    params.append(patient_id)
+    with _conn() as c:
+        c.execute(f"UPDATE patients SET {', '.join(fields)} WHERE id = ?", params)
+
+
+def get_last_visit(patient_id: int) -> dict | None:
+    """The most recent past appointment on file for this patient, if any — lets the scheduler
+    recognize a returning caller's prior visit and ask naturally whether today's call is a
+    follow-up. Includes a cancelled visit too, since "last time we tried to get you in for X" is
+    still relevant context."""
+    now = practice_now().isoformat()
+    with _conn() as c:
+        row = c.execute(
+            "SELECT a.start_at, a.status, t.name AS appt_type_name "
+            "FROM appointments a JOIN appointment_types t ON t.code = a.appt_type_code "
+            "WHERE a.patient_id = ? AND a.start_at < ? "
+            "ORDER BY a.start_at DESC LIMIT 1",
+            (patient_id, now),
+        ).fetchone()
+    return dict(row) if row else None
 
 
 # ─── appointment types / availability ──────────────────────────────────────

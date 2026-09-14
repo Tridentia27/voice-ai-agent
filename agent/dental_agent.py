@@ -373,15 +373,65 @@ class SchedulerAgent(Agent):
         """
         matches = store.find_patients(first_name, last_name, date_of_birth)
         if len(matches) == 1:
-            self.shared.matched_patient_id = matches[0].id
-            detail = f"Matched patient #{matches[0].id} ({first_name} {last_name[0]}.)"
+            patient_id = matches[0].id
+            self.shared.matched_patient_id = patient_id
+            detail = f"Matched patient #{patient_id} ({first_name} {last_name[0]}.)"
             _record(self.shared, "lookup_patient", {"first_name": first_name, "last_name": last_name}, "ok", detail)
-            return f"Found the patient on file. {detail}."
+
+            reply = [f"Found the patient on file. {detail}."]
+            patient = store.get_patient(patient_id)
+            if patient and patient.get("mobile_phone"):
+                # Confirm what's on file rather than blindly re-collecting it — but never read a
+                # full number back; the last 4 digits are enough for the caller to recognize it.
+                reply.append(
+                    f"On file, their mobile number ends in {patient['mobile_phone'][-4:]}. Ask if "
+                    "that's still the best number rather than asking for a new one from scratch — "
+                    "if they give a different number, call update_patient_contact_info with it."
+                )
+            last_visit = store.get_last_visit(patient_id)
+            if last_visit:
+                when = _fmt_dt(datetime.fromisoformat(last_visit["start_at"]))
+                reply.append(
+                    f"Their most recent visit on file was a {last_visit['appt_type_name']} on {when} "
+                    f"({last_visit['status']}). Once you've heard why they're calling today, if it "
+                    "plausibly relates, ask naturally whether this is a follow-up to that — don't lead "
+                    "with it before hearing their reason for calling, and don't mention it at all if it "
+                    "clearly doesn't relate."
+                )
+            return " ".join(reply)
         if len(matches) == 0:
             _record(self.shared, "lookup_patient", {"first_name": first_name, "last_name": last_name}, "ok", "No match")
             return "No matching patient found. Offer to create a new patient record or transfer to the front desk."
         _record(self.shared, "lookup_patient", {"first_name": first_name, "last_name": last_name}, "ok", f"{len(matches)} matches")
         return f"Found {len(matches)} possible matches. Ask a clarifying question before proceeding."
+
+    @function_tool()
+    async def update_patient_contact_info(
+        self,
+        context: RunContext,
+        mobile_phone: Optional[str] = None,
+        email: Optional[str] = None,
+    ) -> str:
+        """Update the current patient's mobile number and/or email on their existing record —
+        use this when a returning patient says their contact info from lookup_patient has
+        changed, instead of creating a new patient record. Requires a patient to already be
+        looked up or created this call.
+
+        Args:
+            mobile_phone: The patient's corrected mobile number, if it changed.
+            email: The patient's corrected email address, if it changed.
+        """
+        if self.shared.matched_patient_id is None:
+            raise ToolError("No patient is identified yet. Call lookup_patient or create_patient first.")
+        store.update_patient(self.shared.matched_patient_id, mobile_phone=mobile_phone, email=email)
+        _record(
+            self.shared,
+            "update_patient_contact_info",
+            {"mobile_phone": mobile_phone, "email": email},
+            "ok",
+            f"Updated contact info for patient #{self.shared.matched_patient_id}",
+        )
+        return "Updated."
 
     @function_tool()
     async def create_patient(
