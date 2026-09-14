@@ -82,12 +82,17 @@ async def entrypoint(ctx: JobContext):
         # schemas, and growing chat history at full input price — a long call was paying
         # standard-input rate ($1/MTok) for the same prefix over and over instead of the
         # cached-read rate ($0.10/MTok) after the first turn writes it to cache.
-        llm=anthropic.LLM(model="claude-haiku-4-5-20251001", caching="ephemeral"),
-        # speaking_rate < 1.0 (default): the caller-reported "rushed" greeting was the voice's
-        # actual delivery pace, not just an interruption cutting it off (that part was fixed
-        # separately) — Inworld's default rate reads as noticeably fast for a front-desk greeting.
+        # _strict_tool_schema=False: with it on (the plugin's default), Anthropic's own strict
+        # tool-schema transform rejects SchedulerAgent's real 13-tool set outright with "Schema is
+        # too complex" — reproduced directly against the live API with SchedulerAgent's actual
+        # tools (fails under strict=True, succeeds under strict=False with the identical tools).
+        # This is what's been causing the "trouble connecting" fallback specifically after
+        # handing off to scheduling.
+        llm=anthropic.LLM(model="claude-haiku-4-5-20251001", caching="ephemeral", _strict_tool_schema=False),
+        # speaking_rate slightly under 1.0 (default): 0.85 (the first attempt) overcorrected and
+        # read as "annoyingly slow" — 0.95 is a much smaller nudge off the default rate.
         tts=inference.TTS(
-            model="inworld/inworld-tts-2", voice="Ashley", language="en", extra_kwargs={"speaking_rate": 0.85}
+            model="inworld/inworld-tts-2", voice="Ashley", language="en", extra_kwargs={"speaking_rate": 0.95}
         ),
         # turn_handling replaces the deprecated top-level allow_interruptions/
         # min_interruption_duration/min_endpointing_delay kwargs (removed in v2.0). "adaptive" mode
