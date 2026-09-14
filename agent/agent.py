@@ -138,15 +138,51 @@ async def entrypoint(ctx: JobContext):
     async def _on_llm_exhausted():
         if store.conversation_outcome(conversation_id) is not None:
             return
+
+        # A fully scripted mini-flow that never touches the (broken) LLM again: speak a fixed
+        # line, capture whatever the caller says next via STT alone (conversation_item_added
+        # fires as soon as a user turn is transcribed, independent of whether the framework's own
+        # follow-up LLM call — which will likely also fail — ever succeeds), then close out. Best
+        # effort and unvalidated by design: a human reads the raw text themselves.
+        captured: dict[str, str | None] = {"text": None}
+        got_reply = asyncio.Event()
+
+        def _capture_next_user_turn(event):
+            if isinstance(event.item, ChatMessage) and event.item.role == "user" and captured["text"] is None:
+                captured["text"] = event.item.text_content or ""
+                got_reply.set()
+
+        session.on("conversation_item_added", _capture_next_user_turn)
         try:
             await session.say(
-                "I'm sorry, I'm having trouble connecting to our system right now. Please try "
-                "calling back in a few minutes, or we'll have someone follow up with you.",
+                "I'm sorry, I'm having trouble connecting to our booking system right now. "
+                "Could you say your phone number so someone can call you back?",
+                allow_interruptions=False,
+            )
+            try:
+                await asyncio.wait_for(got_reply.wait(), timeout=15.0)
+            except asyncio.TimeoutError:
+                pass
+            await session.say(
+                "Thanks — I've got that noted, and someone from the practice will call you back "
+                "shortly. Sorry for the trouble, and have a great day.",
                 allow_interruptions=False,
             )
         except Exception:
-            logger.warning("failed to speak the LLM-exhausted fallback", exc_info=True)
+            logger.warning("failed during the LLM-exhausted callback-number flow", exc_info=True)
+        finally:
+            session.off("conversation_item_added", _capture_next_user_turn)
+
         store.flag_needs_human(conversation_id)
+        number_note = (
+            f'Caller said (raw, unverified): "{captured["text"]}"'
+            if captured["text"]
+            else "Caller didn't provide a callback number before the call ended."
+        )
+        store.set_handoff_notes(
+            conversation_id,
+            f"Technical issue reaching the AI service — the model became unreachable mid-call. {number_note}",
+        )
         store.end_conversation(
             conversation_id, "callback", "Technical issue reaching the AI service — flagged for a callback."
         )

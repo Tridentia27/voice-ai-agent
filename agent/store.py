@@ -9,6 +9,7 @@ PMS adapter without touching the agent's tool-calling logic.
 from __future__ import annotations
 
 import json
+import logging
 import os
 import re
 import sqlite3
@@ -40,6 +41,8 @@ def practice_today() -> date:
 # DATA_DIR points at Render's persistent disk in production (survives redeploys); local dev has
 # no such disk mounted, so it falls back to sitting next to this file, same as before.
 DB_PATH = Path(os.environ.get("DATA_DIR", Path(__file__).parent)) / "squawkvoice.db"
+
+logger = logging.getLogger(__name__)
 
 DEFAULT_INSTRUCTIONS = {
     "front_desk": """You are the AI front desk for Meridian Dental Brookline, answering the phone by voice.
@@ -197,7 +200,8 @@ CREATE TABLE IF NOT EXISTS conversations (
     summary TEXT,
     needs_human INTEGER NOT NULL DEFAULT 0,
     reason_category TEXT,
-    resolved_at TEXT
+    resolved_at TEXT,
+    handoff_notes TEXT
 );
 
 CREATE TABLE IF NOT EXISTS turns (
@@ -325,10 +329,27 @@ def _migrate(c: sqlite3.Connection) -> None:
         c.execute("ALTER TABLE conversations ADD COLUMN reason_category TEXT")
     if "resolved_at" not in conv_cols:
         c.execute("ALTER TABLE conversations ADD COLUMN resolved_at TEXT")
+    if "handoff_notes" not in conv_cols:
+        c.execute("ALTER TABLE conversations ADD COLUMN handoff_notes TEXT")
 
     patient_cols = {row["name"] for row in c.execute("PRAGMA table_info(patients)")}
     if "created_at" not in patient_cols:
         c.execute("ALTER TABLE patients ADD COLUMN created_at TEXT")
+
+    # Closes a real race: two concurrent calls can both run create_patient's find_patients()
+    # check before either INSERT commits, each seeing zero matches, and both succeed — a genuine
+    # duplicate slipped through production this way despite the application-level check. A DB-level
+    # unique index makes the second INSERT fail atomically instead; create_patient catches that and
+    # falls back to the row that won, so this can't recur. Wrapped in try/except since existing
+    # same-name+DOB-but-different-contact-info records (a different, allowed case) would make index
+    # creation itself fail — degrade to "no index" rather than block startup if that happens.
+    try:
+        c.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_patients_name_dob "
+            "ON patients (lower(first_name), lower(last_name), date_of_birth)"
+        )
+    except sqlite3.IntegrityError:
+        logger.warning("could not create idx_patients_name_dob — existing duplicate name+DOB rows present", exc_info=True)
 
 
 def _seed(c: sqlite3.Connection) -> None:
@@ -430,13 +451,23 @@ def create_patient(
     existing = find_patients(first_name, last_name, date_of_birth)
     if len(existing) == 1:
         return {"patient_id": existing[0].id, "created": False}
-    with _conn() as c:
-        cur = c.execute(
-            "INSERT INTO patients (first_name, last_name, date_of_birth, mobile_phone, email, insurance_carrier, created_at) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?)",
-            (first_name, last_name, date_of_birth, mobile_phone, email, insurance_carrier, practice_now().isoformat()),
-        )
-        return {"patient_id": cur.lastrowid, "created": True}
+    try:
+        with _conn() as c:
+            cur = c.execute(
+                "INSERT INTO patients (first_name, last_name, date_of_birth, mobile_phone, email, insurance_carrier, created_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (first_name, last_name, date_of_birth, mobile_phone, email, insurance_carrier, practice_now().isoformat()),
+            )
+            return {"patient_id": cur.lastrowid, "created": True}
+    except sqlite3.IntegrityError:
+        # idx_patients_name_dob caught a genuine race: another call created the same
+        # name+DOB patient between the find_patients() check above and this INSERT. Whichever
+        # request lost the race reuses the record the other one just created, instead of the
+        # duplicate this used to let through.
+        winner = find_patients(first_name, last_name, date_of_birth)
+        if len(winner) == 1:
+            return {"patient_id": winner[0].id, "created": False}
+        raise
 
 
 def update_patient(
@@ -1047,6 +1078,34 @@ def mark_conversation_resolved(conversation_id: str) -> None:
         c.execute("UPDATE conversations SET resolved_at = ? WHERE id = ?", (practice_now().isoformat(), conversation_id))
 
 
+def set_handoff_notes(conversation_id: str, notes: str) -> None:
+    """Overwrites (not appends) the handoff note for a conversation — later calls have more
+    complete context than earlier ones in the same call, so the freshest note wins rather than
+    piling up stale partial ones."""
+    with _conn() as c:
+        c.execute("UPDATE conversations SET handoff_notes = ? WHERE id = ?", (notes, conversation_id))
+
+
+def get_last_booking_context(conversation_id: str) -> dict | None:
+    """The most recent get_availability call this conversation made, if any — appointment type,
+    date range, and provider, straight from the real tool-call log rather than asked of the model
+    again. Used to brief a human on what a caller was actually looking for when a call escalates,
+    without needing an extra LLM turn to summarize it (including at the exact moment the model
+    itself might be unreachable)."""
+    with _conn() as c:
+        row = c.execute(
+            "SELECT args FROM actions WHERE conversation_id = ? AND tool = 'get_availability' "
+            "ORDER BY id DESC LIMIT 1",
+            (conversation_id,),
+        ).fetchone()
+    if row is None:
+        return None
+    try:
+        return json.loads(row["args"])
+    except (TypeError, json.JSONDecodeError):
+        return None
+
+
 # ─── agent configs (editable prompts) ──────────────────────────────────────
 
 
@@ -1159,6 +1218,20 @@ BASELINE_NO_SHOW_RATE = 0.15  # commonly-cited industry-average dental no-show r
 AI_ASSISTED_NO_SHOW_RATE = 0.08  # commonly-cited well-managed-practice no-show rate
 
 
+def list_open_handoffs() -> list[dict]:
+    """Every conversation still waiting on a human, with its handoff note — not scoped to a
+    single day (a callback can sit open across days), unlike the rest of the dashboard. This is
+    the actionable worklist: everything a staff member needs to make the callback without having
+    to re-listen to the transcript first."""
+    with _conn() as c:
+        rows = c.execute(
+            "SELECT id, started_at, reason_category, summary, handoff_notes "
+            "FROM conversations WHERE needs_human = 1 AND resolved_at IS NULL "
+            "ORDER BY started_at DESC"
+        ).fetchall()
+    return [dict(r) for r in rows]
+
+
 def get_dashboard_metrics(day: date) -> dict:
     """Everything the console's Dashboard screen needs for one calendar day, in the practice's
     own timezone — computed here in one place rather than the frontend stitching together
@@ -1255,6 +1328,9 @@ def get_dashboard_metrics(day: date) -> dict:
             }
             for r in reversed(calls)
         ],
+        # Not day-scoped, unlike everything above — a callback can still be open days later, so
+        # this is the full current worklist, not "today's."
+        "callback_queue": list_open_handoffs(),
     }
 
 

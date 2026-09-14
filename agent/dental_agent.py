@@ -168,8 +168,45 @@ def _do_list_providers(shared: SharedState, specialization: str) -> str:
     return "Providers:\n" + "\n".join(lines)
 
 
+def _build_handoff_notes(shared: SharedState, reason: str, best_number: str | None = None) -> str:
+    """Assembles what a human needs to call this patient back knowledgeably: why the call is
+    escalating, who the patient is and their number (if identified), and whatever booking context
+    — appointment type, dates, provider — came up before the handoff. Pulled straight from the
+    real tool-call log and patient record rather than asked of the model again, so this never
+    depends on an extra LLM turn, including the exact moment the model itself might be
+    unreachable."""
+    parts = [reason]
+    phone = best_number
+    if shared.matched_patient_id is not None:
+        patient = store.get_patient(shared.matched_patient_id)
+        if patient:
+            name = f"{patient['first_name']} {patient['last_name']}"
+            phone = phone or patient.get("mobile_phone")
+            parts.append(f"Patient: {name}" + (f" ({phone})" if phone else " (no number on file)") + ".")
+    elif phone:
+        parts.append(f"Callback number: {phone}.")
+    ctx = store.get_last_booking_context(shared.conversation_id)
+    if ctx:
+        bits = []
+        if ctx.get("appointment_type"):
+            appt_type = store.get_appointment_type(ctx["appointment_type"])
+            bits.append(appt_type["name"] if appt_type else ctx["appointment_type"])
+        if ctx.get("earliest_date") or ctx.get("latest_date"):
+            bits.append(f"looking for {ctx.get('earliest_date') or '?'} to {ctx.get('latest_date') or '?'}")
+        if ctx.get("provider_name"):
+            bits.append(f"with {ctx['provider_name']}")
+        if bits:
+            parts.append("Was discussing: " + ", ".join(bits) + ".")
+    return " ".join(parts)
+
+
 def _do_request_callback(shared: SharedState, reason: str, best_number: str, preferred_time: Optional[str]) -> str:
     store.flag_needs_human(shared.conversation_id)
+    store.set_handoff_notes(
+        shared.conversation_id,
+        _build_handoff_notes(shared, reason, best_number)
+        + (f" Preferred callback time: {preferred_time}." if preferred_time else ""),
+    )
     _record(
         shared,
         "request_callback",
@@ -182,6 +219,7 @@ def _do_request_callback(shared: SharedState, reason: str, best_number: str, pre
 
 def _do_transfer_to_human(shared: SharedState, reason: str, target: str) -> str:
     store.flag_needs_human(shared.conversation_id)
+    store.set_handoff_notes(shared.conversation_id, _build_handoff_notes(shared, reason))
     _record(shared, "transfer_to_human", {"reason": reason, "target": target}, "ok", f"Escalated to {target}: {reason}")
     return (
         f"Escalation logged for {target}. Tell the caller a team member will reach out shortly, "
@@ -191,6 +229,12 @@ def _do_transfer_to_human(shared: SharedState, reason: str, target: str) -> str:
 
 def _do_end_conversation(shared: SharedState, outcome: str, summary: str, reason_category: str | None = None) -> str:
     store.end_conversation(shared.conversation_id, outcome, summary, reason_category)
+    if outcome in ("callback", "escalated"):
+        # Covers the case where the model ends the call this way directly, without ever calling
+        # transfer_to_human/request_callback first — still worth a real handoff note, not just
+        # the free-text summary, since a human reading the queue needs the same structured
+        # context (who, what they wanted, what was already discussed) either way.
+        store.set_handoff_notes(shared.conversation_id, _build_handoff_notes(shared, summary))
     _record(shared, "end_conversation", {"outcome": outcome, "reason_category": reason_category}, "ok", summary)
     if shared.on_ended:
         # Scheduled, not awaited: this runs inside a tool call, and the model's goodbye was
@@ -825,6 +869,33 @@ class SchedulerAgent(Agent):
             procedure: The procedure name, e.g. "crown", "cleaning", "extraction".
         """
         return _do_get_fee_range(self.shared, procedure)
+
+    @function_tool()
+    async def request_callback(
+        self, context: RunContext, reason: str, best_number: str, preferred_time: Optional[str] = None
+    ) -> str:
+        """Record a request for the front desk to call the patient back — use this if booking
+        can't be completed here (e.g. something you can't help with, or the caller needs to go).
+
+        Args:
+            reason: What the callback is about.
+            best_number: Best phone number to reach the caller.
+            preferred_time: Caller's preferred callback time, if given.
+        """
+        return _do_request_callback(self.shared, reason, best_number, preferred_time)
+
+    @function_tool()
+    async def transfer_to_human(
+        self, context: RunContext, reason: str, target: Literal["front_desk", "on_call_clinical", "practice_manager"]
+    ) -> str:
+        """Hand the caller to a person. This demo has no real phone transfer wired up — it records
+        the escalation and flags the conversation for a human to call the caller back.
+
+        Args:
+            reason: Why the caller needs a human.
+            target: Which escalation target this should go to.
+        """
+        return _do_transfer_to_human(self.shared, reason, target)
 
     @function_tool()
     async def classify_urgency(self, context: RunContext, symptoms_description: str):

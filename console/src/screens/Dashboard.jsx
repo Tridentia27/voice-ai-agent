@@ -91,6 +91,7 @@ export default function Dashboard() {
     setData((d) => ({
       ...d,
       recent_calls: d.recent_calls.map((c) => (c.id === id ? { ...c, resolved: true } : c)),
+      callback_queue: d.callback_queue.filter((c) => c.id !== id),
     }));
     if (detail?.id === id) setDetail((d) => ({ ...d, resolved_at: new Date().toISOString() }));
   };
@@ -116,6 +117,43 @@ export default function Dashboard() {
           accent={data.needs_human_open > 0}
         />
       </div>
+
+      {data.callback_queue.length > 0 && (
+        <Card>
+          <CardHead
+            title="Needs a callback"
+            sub="Every open handoff, with enough context to make the call without re-listening to the transcript — not limited to today"
+            right={<Pill tone="warn">{data.callback_queue.length} open</Pill>}
+          />
+          <div>
+            {data.callback_queue.map((h, i) => (
+              <div
+                key={h.id}
+                className="px-5 py-3.5 flex items-start justify-between gap-4"
+                style={{ borderTop: i ? `1px solid ${C.line}` : "none" }}
+              >
+                <div className="min-w-0">
+                  <div className="flex items-center gap-2 flex-wrap">
+                    <span className="text-sm font-semibold" style={{ color: C.text }}>
+                      {h.id}
+                    </span>
+                    <span className="text-xs" style={{ color: C.muted }}>
+                      {fmtTimeOnly(h.started_at)}
+                    </span>
+                    {h.reason_category && <Pill tone="neutral">{REASON_LABEL[h.reason_category]}</Pill>}
+                  </div>
+                  <p className="text-sm mt-1.5" style={{ color: C.text }}>
+                    {h.handoff_notes || h.summary || "No notes captured for this handoff."}
+                  </p>
+                </div>
+                <Btn small primary onClick={() => handleResolve(h.id)}>
+                  Mark handled
+                </Btn>
+              </div>
+            ))}
+          </div>
+        </Card>
+      )}
 
       <Card>
         <div className="px-5 py-4 flex items-start gap-3" style={{ borderBottom: `1px solid ${C.line}` }}>
