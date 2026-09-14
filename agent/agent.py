@@ -83,7 +83,12 @@ async def entrypoint(ctx: JobContext):
         # standard-input rate ($1/MTok) for the same prefix over and over instead of the
         # cached-read rate ($0.10/MTok) after the first turn writes it to cache.
         llm=anthropic.LLM(model="claude-haiku-4-5-20251001", caching="ephemeral"),
-        tts=inference.TTS(model="inworld/inworld-tts-2", voice="Ashley", language="en"),
+        # speaking_rate < 1.0 (default): the caller-reported "rushed" greeting was the voice's
+        # actual delivery pace, not just an interruption cutting it off (that part was fixed
+        # separately) — Inworld's default rate reads as noticeably fast for a front-desk greeting.
+        tts=inference.TTS(
+            model="inworld/inworld-tts-2", voice="Ashley", language="en", extra_kwargs={"speaking_rate": 0.85}
+        ),
         # turn_handling replaces the deprecated top-level allow_interruptions/
         # min_interruption_duration/min_endpointing_delay kwargs (removed in v2.0). "adaptive" mode
         # falls back to plain VAD automatically if the deployment doesn't support it — safe to

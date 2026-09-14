@@ -319,9 +319,6 @@ class FrontDeskAgent(Agent):
         context: RunContext,
         outcome: Literal["answered", "escalated", "callback", "abandoned"],
         summary: str,
-        reason_category: Literal[
-            "booking_reschedule", "new_patient_intake", "insurance_cost", "emergency_same_day", "billing_other"
-        ] = "billing_other",
     ) -> str:
         """End the conversation after saying goodbye. Summarise in two sentences without any dates
         of birth, member IDs or phone numbers.
@@ -329,10 +326,8 @@ class FrontDeskAgent(Agent):
         Args:
             outcome: The overall outcome of this call.
             summary: A short, PHI-free summary of what happened.
-            reason_category: The single best-fitting category for why the caller called. Pick
-                whichever was the PRIMARY reason if more than one came up.
         """
-        return _do_end_conversation(self.shared, outcome, summary, reason_category)
+        return _do_end_conversation(self.shared, outcome, summary)
 
 
 class SchedulerAgent(Agent):
@@ -855,9 +850,6 @@ class SchedulerAgent(Agent):
         context: RunContext,
         outcome: Literal["booked", "rescheduled", "cancelled", "callback", "abandoned"],
         summary: str,
-        reason_category: Literal[
-            "booking_reschedule", "new_patient_intake", "insurance_cost", "emergency_same_day", "billing_other"
-        ] = "booking_reschedule",
     ) -> str:
         """End the conversation after saying goodbye. Summarise in two sentences without any dates of
         birth, member IDs or phone numbers.
@@ -865,10 +857,8 @@ class SchedulerAgent(Agent):
         Args:
             outcome: The overall outcome of this call.
             summary: A short, PHI-free summary of what happened.
-            reason_category: The single best-fitting category for why the caller called. Pick
-                whichever was the PRIMARY reason if more than one came up.
         """
-        return _do_end_conversation(self.shared, outcome, summary, reason_category)
+        return _do_end_conversation(self.shared, outcome, summary)
 
 
 class EmergencyTransferAgent(Agent):

@@ -946,9 +946,14 @@ def flag_needs_human(conversation_id: str) -> None:
         c.execute("UPDATE conversations SET needs_human = 1 WHERE id = ?", (conversation_id,))
 
 
-# The five buckets the dashboard's "why patients called" breakdown groups every call into — the
-# agent tags this itself at end_conversation, since inferring it after the fact from which tools
-# fired is a much weaker signal than the model just saying why the call happened.
+# The five buckets the dashboard's "why patients called" breakdown groups every call into.
+# Originally this was a parameter the agent tagged itself at end_conversation — reverted after it
+# turned out to be exactly the kind of tool-schema change that trips Anthropic's strict-mode
+# validation (an optional enum parameter gets unioned with null under strict mode, which broke
+# every call reaching end_conversation with "Invalid schema: Enum value ... does not match
+# declared type" — a new, 100%-reproducing failure, not the pre-existing intermittent "Schema is
+# too complex" issue). Inferring it here instead adds zero new tool-schema surface, at the cost of
+# a weaker signal than the model just saying why the call happened.
 REASON_CATEGORIES = (
     "booking_reschedule",
     "new_patient_intake",
@@ -958,10 +963,30 @@ REASON_CATEGORIES = (
 )
 
 
+def _infer_reason_category(conversation_id: str, c: sqlite3.Connection) -> str:
+    tools_used = {
+        r["tool"] for r in c.execute("SELECT DISTINCT tool FROM actions WHERE conversation_id = ?", (conversation_id,))
+    }
+    triage_levels = {
+        r["level"] for r in c.execute("SELECT DISTINCT level FROM triage_events WHERE conversation_id = ?", (conversation_id,))
+    }
+    if triage_levels & {"EMERGENT", "URGENT"}:
+        return "emergency_same_day"
+    if tools_used & {"book_appointment", "get_availability", "reschedule_appointment", "cancel_appointment"}:
+        return "booking_reschedule"
+    if "create_patient" in tools_used:
+        return "new_patient_intake"
+    if tools_used & {"check_insurance_participation", "get_fee_range"}:
+        return "insurance_cost"
+    return "billing_other"
+
+
 def end_conversation(conversation_id: str, outcome: str, summary: str, reason_category: str | None = None) -> None:
     if reason_category is not None and reason_category not in REASON_CATEGORIES:
         reason_category = "billing_other"
     with _conn() as c:
+        if reason_category is None:
+            reason_category = _infer_reason_category(conversation_id, c)
         c.execute(
             "UPDATE conversations SET ended_at = ?, outcome = ?, summary = ?, reason_category = ? WHERE id = ?",
             (practice_now().isoformat(), outcome, summary, reason_category, conversation_id),
