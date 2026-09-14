@@ -14,6 +14,12 @@ logger = logging.getLogger("voice-agent")
 
 store.init_db()
 
+# Hard backstop against a stuck/leaked session — a LiveKit usage export turned up several early
+# sessions that sat open for hours with no one on the line (one for nearly 15 hours), silently
+# racking up billed room and inference time. No legitimate call should ever run this long, so
+# hitting this is always a bug being caught, never a real conversation being cut short.
+MAX_CALL_DURATION_SECONDS = 20 * 60
+
 
 async def entrypoint(ctx: JobContext):
     await ctx.connect()
@@ -39,6 +45,29 @@ async def entrypoint(ctx: JobContext):
             logger.warning("failed to delete room after call ended", exc_info=True)
 
     shared.on_ended = _hangup
+
+    async def _watchdog() -> None:
+        await asyncio.sleep(MAX_CALL_DURATION_SECONDS)
+        if store.conversation_outcome(conversation_id) is not None:
+            return
+        logger.warning(
+            "call %s exceeded max duration (%ss) — force-ending as a stuck-session safeguard",
+            conversation_id, MAX_CALL_DURATION_SECONDS,
+        )
+        store.flag_needs_human(conversation_id)
+        store.end_conversation(
+            conversation_id, "callback", "Call exceeded the maximum allowed duration — force-ended as a safeguard."
+        )
+        # Deletes the room directly rather than going through shared.on_ended()/_hangup() — that
+        # path waits for the session to go idle first, which is exactly what a genuinely stuck
+        # session (the reason this watchdog exists) might never do. This is a force-kill, not a
+        # graceful goodbye.
+        try:
+            await ctx.delete_room()
+        except Exception:
+            logger.warning("watchdog failed to delete room %s", conversation_id, exc_info=True)
+
+    watchdog_task = asyncio.create_task(_watchdog())
 
     session = AgentSession(
         vad=silero.VAD.load(),
@@ -131,6 +160,7 @@ async def entrypoint(ctx: JobContext):
     )
 
     async def _on_shutdown():
+        watchdog_task.cancel()
         if store.conversation_outcome(conversation_id) is None:
             store.end_conversation(conversation_id, "abandoned", "Caller disconnected before the call ended.")
 
