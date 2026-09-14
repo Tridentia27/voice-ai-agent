@@ -121,9 +121,21 @@ async def _do_classify_urgency(shared: SharedState, symptoms_description: str) -
 
 
 def _do_check_insurance(shared: SharedState, carrier_name: str) -> str:
-    in_network = store.check_insurance_participation(carrier_name)
-    _record(shared, "check_insurance_participation", {"carrier_name": carrier_name}, "ok", str(in_network))
-    return f"{'In network' if in_network else 'Not confirmed in network'} with {carrier_name} at this location."
+    resolved = store.check_insurance_participation(carrier_name)
+    if resolved is None:
+        _record(shared, "check_insurance_participation", {"carrier_name": carrier_name}, "ok", "unrecognized")
+        return (
+            f"\"{carrier_name}\" isn't a carrier we have on file to verify. Don't tell the caller "
+            "they're out of network — say we can't confirm that one and offer a treatment "
+            "coordinator callback to check."
+        )
+    _record(
+        shared, "check_insurance_participation", {"carrier_name": carrier_name}, "ok",
+        f"{resolved['display']}: {'in' if resolved['in_network'] else 'out of'} network",
+    )
+    if resolved["in_network"]:
+        return f"In network with {resolved['display']} at this location."
+    return f"Not in network with {resolved['display']} at this location — offer a treatment coordinator callback."
 
 
 def _do_get_fee_range(shared: SharedState, procedure: str) -> str:
@@ -395,6 +407,13 @@ class SchedulerAgent(Agent):
             email: Patient's email address, if given.
             insurance_carrier: Patient's insurance carrier, if given.
         """
+        if insurance_carrier:
+            # Store the canonical carrier name (e.g. "Delta Dental PPO") rather than however the
+            # caller happened to phrase it ("just Delta") — keeps records consistent and matches
+            # what check_insurance_participation reports elsewhere in the call.
+            resolved = store.resolve_carrier_name(insurance_carrier)
+            if resolved:
+                insurance_carrier = resolved["display"]
         result = store.create_patient(first_name, last_name, date_of_birth, mobile_phone, email, insurance_carrier)
         patient_id = result["patient_id"]
         self.shared.matched_patient_id = patient_id

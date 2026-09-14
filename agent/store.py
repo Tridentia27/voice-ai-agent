@@ -685,7 +685,22 @@ def mark_reminded(appointment_id: int) -> None:
 
 # ─── insurance / fees (static demo tables) ─────────────────────────────────
 
-IN_NETWORK_CARRIERS = {"delta dental ppo", "cigna", "aetna", "metlife"}
+# A small mock payer directory — split into in- and out-of-network so both response paths are
+# demonstrable, not just an always-yes list. Aliases let a caller's natural phrasing ("UHC",
+# "just Cigna", "Delta") still resolve, the same tolerance resolve_provider_name gives names.
+INSURANCE_CARRIERS: dict[str, dict] = {
+    "delta dental ppo": {"display": "Delta Dental PPO", "in_network": True, "aliases": ["delta dental", "delta"]},
+    "united healthcare dental": {
+        "display": "United Healthcare Dental",
+        "in_network": True,
+        "aliases": ["united healthcare", "united", "uhc", "unitedhealthcare"],
+    },
+    "cigna dental ppo": {"display": "Cigna Dental PPO", "in_network": True, "aliases": ["cigna"]},
+    "metlife": {"display": "MetLife", "in_network": True, "aliases": ["met life"]},
+    "guardian dental": {"display": "Guardian Dental", "in_network": True, "aliases": ["guardian"]},
+    "humana dental": {"display": "Humana Dental", "in_network": False, "aliases": ["humana"]},
+    "aetna dmo": {"display": "Aetna DMO", "in_network": False, "aliases": ["aetna"]},
+}
 
 FEE_RANGES = {
     "crown": (1150, 1400),
@@ -696,8 +711,33 @@ FEE_RANGES = {
 }
 
 
-def check_insurance_participation(carrier_name: str) -> bool:
-    return carrier_name.strip().lower() in IN_NETWORK_CARRIERS
+def resolve_carrier_name(carrier_name: str) -> dict | None:
+    """Best-effort match of a caller-given carrier name against the mock payer directory: exact
+    canonical match, then alias match, then a substring match either direction. Returns None
+    rather than guessing when nothing on file reasonably matches, so an unrecognized carrier is
+    never confused with a confirmed out-of-network one."""
+    key = carrier_name.strip().lower()
+    if not key:
+        return None
+    if key in INSURANCE_CARRIERS:
+        return INSURANCE_CARRIERS[key]
+    for info in INSURANCE_CARRIERS.values():
+        if key in info["aliases"]:
+            return info
+    candidates = [
+        info
+        for canonical, info in INSURANCE_CARRIERS.items()
+        if key in canonical or canonical in key or any(key in a or a in key for a in info["aliases"])
+    ]
+    return candidates[0] if len(candidates) == 1 else None
+
+
+def check_insurance_participation(carrier_name: str) -> dict | None:
+    """Returns the matched carrier's directory entry (with 'in_network' and a canonical
+    'display' name), or None if the name doesn't match anything on file — kept distinct from a
+    confirmed out-of-network match so the caller is never told "not in network" for a carrier we
+    simply don't recognize."""
+    return resolve_carrier_name(carrier_name)
 
 
 def get_fee_range(procedure: str) -> tuple[int, int] | None:
