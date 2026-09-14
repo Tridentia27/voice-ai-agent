@@ -34,6 +34,11 @@ export const api = {
       body: JSON.stringify({ instructions }),
     }),
   getMetrics: () => req("/api/metrics"),
+  getDashboard: (date) => req(`/api/dashboard${date ? `?date=${encodeURIComponent(date)}` : ""}`),
+  resolveConversation: (id) => req(`/api/conversations/${encodeURIComponent(id)}/resolve`, { method: "PUT" }),
+  listPendingAttendance: () => req("/api/appointments/pending-attendance"),
+  markAttendance: (id, attended) =>
+    req(`/api/appointments/${id}/attendance`, { method: "PUT", body: JSON.stringify({ attended }) }),
   getAgentCatalog: () => req("/api/agent-catalog"),
   listCustomSkills: () => req("/api/custom-skills"),
   createCustomSkill: (skill) => req("/api/custom-skills", { method: "POST", body: JSON.stringify(skill) }),

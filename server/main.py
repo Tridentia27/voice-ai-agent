@@ -4,6 +4,7 @@ import re
 import sqlite3
 import sys
 import uuid
+from datetime import date as _date
 from pathlib import Path
 from typing import Optional
 
@@ -89,6 +90,40 @@ def api_get_conversation(conversation_id: str):
     if conv is None:
         raise HTTPException(status_code=404, detail="conversation not found")
     return conv
+
+
+@app.put("/api/conversations/{conversation_id}/resolve")
+def api_resolve_conversation(conversation_id: str):
+    conv = store.get_conversation(conversation_id)
+    if conv is None:
+        raise HTTPException(status_code=404, detail="conversation not found")
+    store.mark_conversation_resolved(conversation_id)
+    return store.get_conversation(conversation_id)
+
+
+@app.get("/api/dashboard")
+def api_get_dashboard(date: Optional[str] = None):
+    # date defaults to "today" in the practice's own timezone, not the server's (Render runs in
+    # UTC) — matches every other "what day is it" decision in this app (see practice_now()).
+    day = _date.fromisoformat(date) if date else store.practice_today()
+    return store.get_dashboard_metrics(day)
+
+
+class AttendanceUpdate(BaseModel):
+    attended: bool
+
+
+@app.get("/api/appointments/pending-attendance")
+def api_list_pending_attendance(within_days: int = 14):
+    return store.list_appointments_pending_attendance(within_days)
+
+
+@app.put("/api/appointments/{appointment_id}/attendance")
+def api_mark_attendance(appointment_id: int, body: AttendanceUpdate):
+    if store.get_appointment(appointment_id) is None:
+        raise HTTPException(status_code=404, detail="appointment not found")
+    store.mark_appointment_attendance(appointment_id, body.attended)
+    return {"ok": True}
 
 
 @app.get("/api/appointment-types")

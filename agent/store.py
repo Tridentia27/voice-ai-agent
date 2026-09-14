@@ -119,7 +119,8 @@ CREATE TABLE IF NOT EXISTS patients (
     date_of_birth TEXT NOT NULL,
     mobile_phone TEXT,
     email TEXT,
-    insurance_carrier TEXT
+    insurance_carrier TEXT,
+    created_at TEXT
 );
 
 CREATE TABLE IF NOT EXISTS providers (
@@ -194,7 +195,9 @@ CREATE TABLE IF NOT EXISTS conversations (
     ended_at TEXT,
     outcome TEXT,
     summary TEXT,
-    needs_human INTEGER NOT NULL DEFAULT 0
+    needs_human INTEGER NOT NULL DEFAULT 0,
+    reason_category TEXT,
+    resolved_at TEXT
 );
 
 CREATE TABLE IF NOT EXISTS turns (
@@ -317,6 +320,16 @@ def _migrate(c: sqlite3.Connection) -> None:
     if "reminded_at" not in appt_cols:
         c.execute("ALTER TABLE appointments ADD COLUMN reminded_at TEXT")
 
+    conv_cols = {row["name"] for row in c.execute("PRAGMA table_info(conversations)")}
+    if "reason_category" not in conv_cols:
+        c.execute("ALTER TABLE conversations ADD COLUMN reason_category TEXT")
+    if "resolved_at" not in conv_cols:
+        c.execute("ALTER TABLE conversations ADD COLUMN resolved_at TEXT")
+
+    patient_cols = {row["name"] for row in c.execute("PRAGMA table_info(patients)")}
+    if "created_at" not in patient_cols:
+        c.execute("ALTER TABLE patients ADD COLUMN created_at TEXT")
+
 
 def _seed(c: sqlite3.Connection) -> None:
     c.execute(
@@ -419,9 +432,9 @@ def create_patient(
         return {"patient_id": existing[0].id, "created": False}
     with _conn() as c:
         cur = c.execute(
-            "INSERT INTO patients (first_name, last_name, date_of_birth, mobile_phone, email, insurance_carrier) "
-            "VALUES (?, ?, ?, ?, ?, ?)",
-            (first_name, last_name, date_of_birth, mobile_phone, email, insurance_carrier),
+            "INSERT INTO patients (first_name, last_name, date_of_birth, mobile_phone, email, insurance_carrier, created_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (first_name, last_name, date_of_birth, mobile_phone, email, insurance_carrier, practice_now().isoformat()),
         )
         return {"patient_id": cur.lastrowid, "created": True}
 
@@ -683,6 +696,45 @@ def cancel_appointment(appointment_id: int, reason: str) -> None:
         )
 
 
+def get_appointment(appointment_id: int) -> dict | None:
+    with _conn() as c:
+        row = c.execute("SELECT * FROM appointments WHERE id = ?", (appointment_id,)).fetchone()
+    return dict(row) if row else None
+
+
+def mark_appointment_attendance(appointment_id: int, attended: bool) -> None:
+    """Marks a past appointment as completed or a no-show — there's no real PMS behind this
+    system, so nothing else could ever tell us whether a patient actually showed up. Only
+    meaningful for real "completed chair time" reporting once staff actually use it; a
+    'scheduled' appointment whose time has passed is neither, and stays that way until marked."""
+    with _conn() as c:
+        c.execute(
+            "UPDATE appointments SET status = ? WHERE id = ?",
+            ("completed" if attended else "no_show", appointment_id),
+        )
+
+
+def list_appointments_pending_attendance(within_days: int = 14) -> list[dict]:
+    """Past appointments still sitting as 'scheduled' — nobody has said yet whether the patient
+    showed up. Bounded to a recent window so this doesn't dredge up months of ancient bookings
+    from before this feature existed."""
+    now = practice_now()
+    cutoff = now - timedelta(days=within_days)
+    with _conn() as c:
+        rows = c.execute(
+            "SELECT a.id, a.start_at, a.appt_type_code, t.name AS appt_type_name, "
+            "p.name AS provider_name, pt.first_name, pt.last_name "
+            "FROM appointments a "
+            "JOIN appointment_types t ON t.code = a.appt_type_code "
+            "JOIN providers p ON p.id = a.provider_id "
+            "JOIN patients pt ON pt.id = a.patient_id "
+            "WHERE a.status = 'scheduled' AND a.start_at < ? AND a.start_at >= ? "
+            "ORDER BY a.start_at DESC",
+            (now.isoformat(), cutoff.isoformat()),
+        ).fetchall()
+    return [dict(r) for r in rows]
+
+
 def list_appointments(patient_id: int) -> list[dict]:
     now = datetime.now().isoformat()
     with _conn() as c:
@@ -797,10 +849,14 @@ def get_fee_range(procedure: str) -> tuple[int, int] | None:
 
 
 def create_conversation(conversation_id: str, channel: str = "voice") -> None:
+    # practice_now(), not datetime.now() — Render runs in UTC, and a "calls today" dashboard
+    # bucketing by calendar day needs this on the same clock as appointments/patients.created_at,
+    # both of which are already practice-local. Using the server's own UTC clock here would shift
+    # every call by 7-8 hours, misfiling anything near midnight into the wrong day.
     with _conn() as c:
         c.execute(
             "INSERT OR IGNORE INTO conversations (id, channel, started_at) VALUES (?, ?, ?)",
-            (conversation_id, channel, datetime.now().isoformat()),
+            (conversation_id, channel, practice_now().isoformat()),
         )
 
 
@@ -890,11 +946,25 @@ def flag_needs_human(conversation_id: str) -> None:
         c.execute("UPDATE conversations SET needs_human = 1 WHERE id = ?", (conversation_id,))
 
 
-def end_conversation(conversation_id: str, outcome: str, summary: str) -> None:
+# The five buckets the dashboard's "why patients called" breakdown groups every call into — the
+# agent tags this itself at end_conversation, since inferring it after the fact from which tools
+# fired is a much weaker signal than the model just saying why the call happened.
+REASON_CATEGORIES = (
+    "booking_reschedule",
+    "new_patient_intake",
+    "insurance_cost",
+    "emergency_same_day",
+    "billing_other",
+)
+
+
+def end_conversation(conversation_id: str, outcome: str, summary: str, reason_category: str | None = None) -> None:
+    if reason_category is not None and reason_category not in REASON_CATEGORIES:
+        reason_category = "billing_other"
     with _conn() as c:
         c.execute(
-            "UPDATE conversations SET ended_at = ?, outcome = ?, summary = ? WHERE id = ?",
-            (datetime.now().isoformat(), outcome, summary, conversation_id),
+            "UPDATE conversations SET ended_at = ?, outcome = ?, summary = ?, reason_category = ? WHERE id = ?",
+            (practice_now().isoformat(), outcome, summary, reason_category, conversation_id),
         )
 
 
@@ -902,6 +972,13 @@ def conversation_outcome(conversation_id: str) -> str | None:
     with _conn() as c:
         row = c.execute("SELECT outcome FROM conversations WHERE id = ?", (conversation_id,)).fetchone()
     return row["outcome"] if row else None
+
+
+def mark_conversation_resolved(conversation_id: str) -> None:
+    """Clears a needs_human flag once staff has actually dealt with it — needs_human on its own
+    was a one-way flag with no way to say "handled," so the inbox only ever grew."""
+    with _conn() as c:
+        c.execute("UPDATE conversations SET resolved_at = ? WHERE id = ?", (practice_now().isoformat(), conversation_id))
 
 
 # ─── agent configs (editable prompts) ──────────────────────────────────────
@@ -1003,6 +1080,116 @@ def get_metrics() -> dict:
         ).fetchone()[0]
         escalated = c.execute("SELECT COUNT(*) FROM conversations WHERE needs_human = 1").fetchone()[0]
     return {"total_calls": total, "answered": answered, "booked": booked, "escalated": escalated}
+
+
+# Chair-hour dollar rates and no-show-rate benchmarks used below — sourced from commonly-cited
+# 2026 dental industry ranges (general-dentistry production per chair hour, hygienist production
+# per hour, and average vs. well-managed-practice no-show rates), not measured from this practice.
+# Anything computed from these constants is explicitly an industry-benchmark estimate, not a
+# measurement, and must stay labeled that way wherever it's shown.
+DDS_RATE_PER_HOUR = 425.0  # midpoint of the commonly-cited $250-600/hr general-dentistry range
+RDH_RATE_PER_HOUR = 150.0  # commonly-cited hygienist production-per-hour benchmark
+BASELINE_NO_SHOW_RATE = 0.15  # commonly-cited industry-average dental no-show rate
+AI_ASSISTED_NO_SHOW_RATE = 0.08  # commonly-cited well-managed-practice no-show rate
+
+
+def get_dashboard_metrics(day: date) -> dict:
+    """Everything the console's Dashboard screen needs for one calendar day, in the practice's
+    own timezone — computed here in one place rather than the frontend stitching together
+    several endpoints. Every figure is a real measurement from this database except
+    chair_time.benchmark_incremental_*, which is an industry-benchmark projection (see the
+    constants above) applied to real completed-appointment volume — it is not measured, and the
+    frontend must label it as an estimate, not fold it into the "real" totals."""
+    day_start = datetime.combine(day, datetime.min.time())
+    day_end = day_start + timedelta(days=1)
+    day_start_iso, day_end_iso = day_start.isoformat(), day_end.isoformat()
+
+    with _conn() as c:
+        calls = c.execute(
+            "SELECT id, outcome, needs_human, resolved_at, reason_category, summary, started_at "
+            "FROM conversations WHERE started_at >= ? AND started_at < ? ORDER BY started_at",
+            (day_start_iso, day_end_iso),
+        ).fetchall()
+        new_patients = c.execute(
+            "SELECT COUNT(*) FROM patients WHERE created_at >= ? AND created_at < ?",
+            (day_start_iso, day_end_iso),
+        ).fetchone()[0]
+        # Appointments whose visit falls that day, joined to the provider's credential so the
+        # dollar conversion can apply the right per-hour rate (DDS vs. RDH).
+        appts = c.execute(
+            "SELECT a.status, a.start_at, a.end_at, p.credential "
+            "FROM appointments a JOIN providers p ON p.id = a.provider_id "
+            "WHERE a.start_at >= ? AND a.start_at < ? AND a.status != 'cancelled'",
+            (day_start_iso, day_end_iso),
+        ).fetchall()
+
+    calls_answered = len(calls)
+    appointments_booked = sum(1 for r in calls if r["outcome"] in ("booked", "rescheduled"))
+    needs_human_total = sum(1 for r in calls if r["needs_human"])
+    needs_human_open = sum(1 for r in calls if r["needs_human"] and not r["resolved_at"])
+
+    calls_by_hour = [0] * 24
+    for r in calls:
+        calls_by_hour[datetime.fromisoformat(r["started_at"]).hour] += 1
+
+    reason_counts = {k: 0 for k in REASON_CATEGORIES}
+    for r in calls:
+        if r["reason_category"] in reason_counts:
+            reason_counts[r["reason_category"]] += 1
+    tagged_total = sum(reason_counts.values())
+    reason_breakdown = [
+        {"category": k, "count": v, "pct": round(100 * v / tagged_total, 1) if tagged_total else 0.0}
+        for k, v in reason_counts.items()
+    ]
+
+    booked_minutes = {"DDS": 0.0, "RDH": 0.0}
+    completed_minutes = {"DDS": 0.0, "RDH": 0.0}
+    for r in appts:
+        mins = (datetime.fromisoformat(r["end_at"]) - datetime.fromisoformat(r["start_at"])).total_seconds() / 60
+        cred = r["credential"] if r["credential"] in booked_minutes else "DDS"
+        booked_minutes[cred] += mins
+        if r["status"] == "completed":
+            completed_minutes[cred] += mins
+
+    rate = {"DDS": DDS_RATE_PER_HOUR, "RDH": RDH_RATE_PER_HOUR}
+    booked_value = sum(booked_minutes[k] / 60 * rate[k] for k in rate)
+    completed_value = sum(completed_minutes[k] / 60 * rate[k] for k in rate)
+    completed_total_minutes = sum(completed_minutes.values())
+
+    benchmark_incremental_minutes = completed_total_minutes * (BASELINE_NO_SHOW_RATE - AI_ASSISTED_NO_SHOW_RATE)
+    blended_rate = (completed_value / (completed_total_minutes / 60)) if completed_total_minutes else (rate["DDS"] + rate["RDH"]) / 2
+    benchmark_incremental_value = benchmark_incremental_minutes / 60 * blended_rate
+
+    return {
+        "date": day.isoformat(),
+        "calls_answered": calls_answered,
+        "appointments_booked": appointments_booked,
+        "new_patients": new_patients,
+        "needs_human_total": needs_human_total,
+        "needs_human_open": needs_human_open,
+        "calls_by_hour": calls_by_hour,
+        "reason_breakdown": reason_breakdown,
+        "chair_time": {
+            "booked_minutes": round(sum(booked_minutes.values())),
+            "completed_minutes": round(completed_total_minutes),
+            "booked_value": round(booked_value),
+            "completed_value": round(completed_value),
+            "benchmark_incremental_minutes": round(benchmark_incremental_minutes),
+            "benchmark_incremental_value": round(benchmark_incremental_value),
+        },
+        "recent_calls": [
+            {
+                "id": r["id"],
+                "started_at": r["started_at"],
+                "outcome": r["outcome"],
+                "needs_human": bool(r["needs_human"]),
+                "resolved": bool(r["resolved_at"]),
+                "reason_category": r["reason_category"],
+                "summary": r["summary"],
+            }
+            for r in reversed(calls)
+        ],
+    }
 
 
 # ─── providers (roster + calendar connection) ──────────────────────────────

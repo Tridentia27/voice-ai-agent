@@ -2,7 +2,7 @@ import { useEffect, useMemo, useState } from "react";
 import { AlertTriangle, Check, Phone } from "lucide-react";
 import { api } from "../api";
 import { AGENT_LABEL, AGENT_TONE, C } from "../theme";
-import { formatCallerTime } from "../time";
+import { formatPracticeLocal } from "../time";
 import { Card, CardHead, Pill } from "../components/primitives";
 
 const OUTCOME_TONE = {
@@ -25,7 +25,10 @@ const OUTCOME_LABEL = {
   abandoned: "Abandoned",
 };
 
-const fmtTime = formatCallerTime;
+// conversations.started_at/ended_at are practice-local naive timestamps (see store.py's
+// create_conversation/end_conversation — fixed to use practice_now(), not the server's own UTC
+// clock), so this needs the naive-local parser, not the UTC-assuming one.
+const fmtTime = formatPracticeLocal;
 
 export default function Inbox() {
   const [conversations, setConversations] = useState([]);

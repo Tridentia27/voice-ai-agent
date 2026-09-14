@@ -189,9 +189,9 @@ def _do_transfer_to_human(shared: SharedState, reason: str, target: str) -> str:
     )
 
 
-def _do_end_conversation(shared: SharedState, outcome: str, summary: str) -> str:
-    store.end_conversation(shared.conversation_id, outcome, summary)
-    _record(shared, "end_conversation", {"outcome": outcome}, "ok", summary)
+def _do_end_conversation(shared: SharedState, outcome: str, summary: str, reason_category: str | None = None) -> str:
+    store.end_conversation(shared.conversation_id, outcome, summary, reason_category)
+    _record(shared, "end_conversation", {"outcome": outcome, "reason_category": reason_category}, "ok", summary)
     if shared.on_ended:
         # Scheduled, not awaited: this runs inside a tool call, and the model's goodbye was
         # already spoken in the turn before this tool was called (per every end_conversation
@@ -319,6 +319,9 @@ class FrontDeskAgent(Agent):
         context: RunContext,
         outcome: Literal["answered", "escalated", "callback", "abandoned"],
         summary: str,
+        reason_category: Literal[
+            "booking_reschedule", "new_patient_intake", "insurance_cost", "emergency_same_day", "billing_other"
+        ] = "billing_other",
     ) -> str:
         """End the conversation after saying goodbye. Summarise in two sentences without any dates
         of birth, member IDs or phone numbers.
@@ -326,8 +329,10 @@ class FrontDeskAgent(Agent):
         Args:
             outcome: The overall outcome of this call.
             summary: A short, PHI-free summary of what happened.
+            reason_category: The single best-fitting category for why the caller called. Pick
+                whichever was the PRIMARY reason if more than one came up.
         """
-        return _do_end_conversation(self.shared, outcome, summary)
+        return _do_end_conversation(self.shared, outcome, summary, reason_category)
 
 
 class SchedulerAgent(Agent):
@@ -850,6 +855,9 @@ class SchedulerAgent(Agent):
         context: RunContext,
         outcome: Literal["booked", "rescheduled", "cancelled", "callback", "abandoned"],
         summary: str,
+        reason_category: Literal[
+            "booking_reschedule", "new_patient_intake", "insurance_cost", "emergency_same_day", "billing_other"
+        ] = "booking_reschedule",
     ) -> str:
         """End the conversation after saying goodbye. Summarise in two sentences without any dates of
         birth, member IDs or phone numbers.
@@ -857,8 +865,10 @@ class SchedulerAgent(Agent):
         Args:
             outcome: The overall outcome of this call.
             summary: A short, PHI-free summary of what happened.
+            reason_category: The single best-fitting category for why the caller called. Pick
+                whichever was the PRIMARY reason if more than one came up.
         """
-        return _do_end_conversation(self.shared, outcome, summary)
+        return _do_end_conversation(self.shared, outcome, summary, reason_category)
 
 
 class EmergencyTransferAgent(Agent):
@@ -876,7 +886,9 @@ class EmergencyTransferAgent(Agent):
         store.add_turn(self.shared.conversation_id, "agent", triage.EMERGENT_SCRIPT, "emergency_transfer")
         await self.session.say(triage.EMERGENT_SCRIPT, allow_interruptions=False)
         _do_transfer_to_human(self.shared, "EMERGENT triage", "on_call_clinical")
-        _do_end_conversation(self.shared, "escalated", "Emergency triage — transferred to on-call clinical.")
+        _do_end_conversation(
+            self.shared, "escalated", "Emergency triage — transferred to on-call clinical.", "emergency_same_day"
+        )
 
 
 class DynamicAgent(Agent):

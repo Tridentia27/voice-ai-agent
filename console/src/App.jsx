@@ -1,6 +1,7 @@
 import { useState } from "react";
-import { Bot, Inbox as InboxIcon, LayoutGrid, Phone, Stethoscope } from "lucide-react";
+import { Bot, Inbox as InboxIcon, LayoutDashboard, LayoutGrid, Phone, Stethoscope } from "lucide-react";
 import { C } from "./theme";
+import Dashboard from "./screens/Dashboard";
 import ConsoleScreen from "./screens/Console";
 import Inbox from "./screens/Inbox";
 import Agents from "./screens/Agents";
@@ -8,6 +9,7 @@ import Providers from "./screens/Providers";
 import TestCall from "./screens/TestCall";
 
 const NAV = [
+  ["dashboard", "Dashboard", LayoutDashboard],
   ["console", "Console", LayoutGrid],
   ["inbox", "Inbox", InboxIcon],
   ["agents", "Agents", Bot],
@@ -16,6 +18,7 @@ const NAV = [
 ];
 
 const HEADS = {
+  dashboard: ["Dashboard", "Meridian Dental Brookline · today, practice time"],
   console: ["Console", "Meridian Dental Brookline · single location, mock PMS"],
   inbox: ["Inbox", "Every call the agent handled — transcript, actions, and which agent was active"],
   agents: ["Agent configuration", "Booking rules and prompts — edits take effect on the next call"],
@@ -100,6 +103,9 @@ export default function App() {
           </div>
           {/* All screens stay mounted so switching tabs doesn't tear down (and re-create) the
               TestCall screen's live LiveKit connection — only the active one is visible. */}
+          <div hidden={tab !== "dashboard"}>
+            <Dashboard />
+          </div>
           <div hidden={tab !== "console"}>
             <ConsoleScreen />
           </div>
