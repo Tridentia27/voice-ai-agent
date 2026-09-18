@@ -102,11 +102,18 @@ def api_resolve_conversation(conversation_id: str):
 
 
 @app.get("/api/dashboard")
-def api_get_dashboard(date: Optional[str] = None):
-    # date defaults to "today" in the practice's own timezone, not the server's (Render runs in
-    # UTC) — matches every other "what day is it" decision in this app (see practice_now()).
-    day = _date.fromisoformat(date) if date else store.practice_today()
-    return store.get_dashboard_metrics(day)
+def api_get_dashboard(date_from: Optional[str] = None, date_to: Optional[str] = None, date: Optional[str] = None):
+    # date_from/date_to default to "today" in the practice's own timezone, not the server's
+    # (Render runs in UTC) — matches every other "what day is it" decision in this app (see
+    # practice_now()). `date` is kept as an alias for a single-day query for backward compat.
+    if date_from:
+        start = _date.fromisoformat(date_from)
+        end = _date.fromisoformat(date_to) if date_to else start
+    elif date:
+        start = end = _date.fromisoformat(date)
+    else:
+        start = end = store.practice_today()
+    return store.get_dashboard_metrics(start, end)
 
 
 class AttendanceUpdate(BaseModel):

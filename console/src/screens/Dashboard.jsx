@@ -172,24 +172,50 @@ function CallDetailModal({ conversationId, onClose, onResolve }) {
   );
 }
 
+const todayIso = () => new Date().toISOString().slice(0, 10);
+const isoDaysAgo = (n) => {
+  const d = new Date();
+  d.setDate(d.getDate() - n);
+  return d.toISOString().slice(0, 10);
+};
+
+const RANGE_PRESETS = [
+  { key: "today", label: "Today", from: todayIso, to: todayIso },
+  { key: "7d", label: "Last 7 days", from: () => isoDaysAgo(6), to: todayIso },
+  { key: "30d", label: "Last 30 days", from: () => isoDaysAgo(29), to: todayIso },
+  { key: "90d", label: "Last 3 months", from: () => isoDaysAgo(89), to: todayIso },
+];
+
 export default function Dashboard() {
-  const [date, setDate] = useState(() => new Date().toISOString().slice(0, 10));
+  const [preset, setPreset] = useState("today");
+  const [range, setRange] = useState(() => ({ from: todayIso(), to: todayIso() }));
   const [data, setData] = useState(null);
   const [openCallId, setOpenCallId] = useState(null);
   const [search, setSearch] = useState("");
   const [agentFilter, setAgentFilter] = useState("all");
   const [sort, setSort] = useState({ key: "started_at", dir: "desc" });
 
+  const applyPreset = (key) => {
+    const p = RANGE_PRESETS.find((r) => r.key === key);
+    setPreset(key);
+    setRange({ from: p.from(), to: p.to() });
+  };
+
+  const applyCustomRange = (field, value) => {
+    setPreset("custom");
+    setRange((r) => ({ ...r, [field]: value }));
+  };
+
   useEffect(() => {
     let cancelled = false;
-    const load = () => api.getDashboard(date).then((d) => !cancelled && setData(d));
+    const load = () => api.getDashboard(range.from, range.to).then((d) => !cancelled && setData(d));
     load();
     const id = setInterval(load, 8000);
     return () => {
       cancelled = true;
       clearInterval(id);
     };
-  }, [date]);
+  }, [range.from, range.to]);
 
   const maxHourCount = useMemo(() => (data ? Math.max(1, ...CHART_HOURS.map((h) => data.calls_by_hour[h])) : 1), [data]);
   const peakHour = useMemo(() => {
@@ -234,7 +260,11 @@ export default function Dashboard() {
   if (!data) return null;
 
   const ct = data.chair_time;
-  const isToday = date === new Date().toISOString().slice(0, 10);
+  const isSingleDay = data.date_from === data.date_to;
+  const isToday = isSingleDay && data.date_from === todayIso();
+  const periodLabel = isSingleDay
+    ? fmtHeaderDate(data.date_from)
+    : `${formatPracticeLocal(`${data.date_from}T00:00:00`, { day: "numeric", month: "short", year: "numeric", hour: undefined, minute: undefined })} – ${formatPracticeLocal(`${data.date_to}T00:00:00`, { day: "numeric", month: "short", year: "numeric", hour: undefined, minute: undefined })}`;
 
   return (
     <div className="space-y-5">
@@ -247,17 +277,48 @@ export default function Dashboard() {
             <Pill tone="neutral">Live</Pill>
           </div>
           <p className="text-sm mt-1" style={{ color: C.muted }}>
-            {fmtHeaderDate(data.date)} · SquawkVoice handled {data.calls_answered} of {data.calls_answered} calls{" "}
-            {isToday ? "today" : "that day"}.
+            {periodLabel} · SquawkVoice handled {data.calls_answered} calls {isToday ? "today" : "in this period"}.
           </p>
         </div>
-        <input
-          type="date"
-          value={date}
-          onChange={(e) => setDate(e.target.value)}
-          className="text-sm px-3 py-2 rounded-lg focus:outline-none focus:ring-2"
-          style={{ border: `1px solid ${C.line}`, background: C.white, color: C.text, outlineColor: C.teal }}
-        />
+        <div className="flex flex-wrap items-center gap-2">
+          {RANGE_PRESETS.map((p) => (
+            <button
+              key={p.key}
+              onClick={() => applyPreset(p.key)}
+              className="text-sm px-3 py-2 rounded-lg focus:outline-none"
+              style={{
+                border: `1px solid ${preset === p.key ? C.ink : C.line}`,
+                background: preset === p.key ? C.ink : C.white,
+                color: preset === p.key ? C.white : C.text,
+                fontWeight: preset === p.key ? 600 : 400,
+              }}
+            >
+              {p.label}
+            </button>
+          ))}
+          <div className="flex items-center gap-1.5">
+            <input
+              type="date"
+              value={range.from}
+              max={range.to}
+              onChange={(e) => applyCustomRange("from", e.target.value)}
+              className="text-sm px-2.5 py-2 rounded-lg focus:outline-none focus:ring-2"
+              style={{ border: `1px solid ${preset === "custom" ? C.ink : C.line}`, background: C.white, color: C.text, outlineColor: C.teal }}
+            />
+            <span className="text-sm" style={{ color: C.muted }}>
+              –
+            </span>
+            <input
+              type="date"
+              value={range.to}
+              min={range.from}
+              max={todayIso()}
+              onChange={(e) => applyCustomRange("to", e.target.value)}
+              className="text-sm px-2.5 py-2 rounded-lg focus:outline-none focus:ring-2"
+              style={{ border: `1px solid ${preset === "custom" ? C.ink : C.line}`, background: C.white, color: C.text, outlineColor: C.teal }}
+            />
+          </div>
+        </div>
       </div>
 
       <div className="flex flex-wrap gap-4">
@@ -413,27 +474,28 @@ export default function Dashboard() {
         <Card>
           <CardHead title="Why patients called" sub={`${data.reason_breakdown.reduce((s, r) => s + r.count, 0)} calls classified`} />
           <div className="px-5 py-4 space-y-3">
-            {data.reason_breakdown.every((r) => r.count === 0) && (
+            {data.reason_breakdown.every((r) => r.count === 0) ? (
               <div className="text-sm" style={{ color: C.muted }}>
-                No tagged calls yet today.
+                No tagged calls in this period yet.
               </div>
+            ) : (
+              data.reason_breakdown.map((r) => (
+                <div key={r.category}>
+                  <div className="flex items-center justify-between text-sm mb-1">
+                    <span style={{ color: C.text }}>{REASON_LABEL[r.category]}</span>
+                    <span className="tabular-nums font-medium" style={{ color: C.ink }}>
+                      {r.pct}%
+                    </span>
+                  </div>
+                  <div className="h-1.5 rounded-full overflow-hidden" style={{ background: C.line }}>
+                    <div
+                      className="h-full rounded-full"
+                      style={{ width: `${r.pct}%`, background: r.category === "emergency_same_day" ? C.rust : C.ink }}
+                    />
+                  </div>
+                </div>
+              ))
             )}
-            {data.reason_breakdown.map((r) => (
-              <div key={r.category}>
-                <div className="flex items-center justify-between text-sm mb-1">
-                  <span style={{ color: C.text }}>{REASON_LABEL[r.category]}</span>
-                  <span className="tabular-nums font-medium" style={{ color: C.ink }}>
-                    {r.pct}%
-                  </span>
-                </div>
-                <div className="h-1.5 rounded-full overflow-hidden" style={{ background: C.line }}>
-                  <div
-                    className="h-full rounded-full"
-                    style={{ width: `${r.pct}%`, background: r.category === "emergency_same_day" ? C.rust : C.ink }}
-                  />
-                </div>
-              </div>
-            ))}
           </div>
         </Card>
       </div>
@@ -445,7 +507,7 @@ export default function Dashboard() {
               Call history
             </h2>
             <p className="text-xs mt-0.5" style={{ color: C.muted }}>
-              {isToday ? "Today" : "Selected day"} · {formatPracticeLocal(`${data.date}T00:00:00`, { day: "numeric", month: "short", year: "numeric", hour: undefined, minute: undefined })}
+              {isToday ? "Today" : isSingleDay ? "Selected day" : "Selected range"} · {periodLabel}
             </p>
           </div>
           <div className="flex items-center gap-2">

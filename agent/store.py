@@ -1305,15 +1305,18 @@ def list_open_handoffs() -> list[dict]:
     return result
 
 
-def get_dashboard_metrics(day: date) -> dict:
-    """Everything the console's Dashboard screen needs for one calendar day, in the practice's
-    own timezone — computed here in one place rather than the frontend stitching together
-    several endpoints. Every figure is a real measurement from this database except
+def get_dashboard_metrics(date_from: date, date_to: date | None = None) -> dict:
+    """Everything the console's Dashboard screen needs for a range of calendar days (inclusive,
+    date_from through date_to — a single day when date_to is omitted), in the practice's own
+    timezone. Computed here in one place rather than the frontend stitching together several
+    endpoints. Every figure is a real measurement from this database except
     chair_time.benchmark_incremental_*, which is an industry-benchmark projection (see the
     constants above) applied to real completed-appointment volume — it is not measured, and the
     frontend must label it as an estimate, not fold it into the "real" totals."""
-    day_start = datetime.combine(day, datetime.min.time())
-    day_end = day_start + timedelta(days=1)
+    if date_to is None:
+        date_to = date_from
+    day_start = datetime.combine(date_from, datetime.min.time())
+    day_end = datetime.combine(date_to, datetime.min.time()) + timedelta(days=1)
     day_start_iso, day_end_iso = day_start.isoformat(), day_end.isoformat()
 
     with _conn() as c:
@@ -1380,7 +1383,8 @@ def get_dashboard_metrics(day: date) -> dict:
         oldest_waiting_minutes = round((practice_now() - oldest_started).total_seconds() / 60)
 
     return {
-        "date": day.isoformat(),
+        "date_from": date_from.isoformat(),
+        "date_to": date_to.isoformat(),
         "calls_answered": calls_answered,
         "appointments_booked": appointments_booked,
         "new_patients": new_patients,

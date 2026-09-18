@@ -34,7 +34,13 @@ export const api = {
       body: JSON.stringify({ instructions }),
     }),
   getMetrics: () => req("/api/metrics"),
-  getDashboard: (date) => req(`/api/dashboard${date ? `?date=${encodeURIComponent(date)}` : ""}`),
+  getDashboard: (dateFrom, dateTo) => {
+    const qs = new URLSearchParams();
+    if (dateFrom) qs.set("date_from", dateFrom);
+    if (dateTo) qs.set("date_to", dateTo);
+    const s = qs.toString();
+    return req(`/api/dashboard${s ? `?${s}` : ""}`);
+  },
   resolveConversation: (id) => req(`/api/conversations/${encodeURIComponent(id)}/resolve`, { method: "PUT" }),
   listPendingAttendance: () => req("/api/appointments/pending-attendance"),
   markAttendance: (id, attended) =>
