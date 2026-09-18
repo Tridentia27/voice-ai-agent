@@ -649,7 +649,14 @@ class SchedulerAgent(Agent):
         if not slots:
             return "No availability found in that window. Ask if a wider date range works."
         lines = [f"- slot_id={s.slot_id}: {_fmt_dt(s.start_at)} with {s.provider_name}" for s in slots]
-        return "Available slots (use the slot_id exactly when booking):\n" + "\n".join(lines)
+        distinct_providers = {s.provider_name for s in slots}
+        note = (
+            f"\nThese slots span {len(distinct_providers)} different providers ({', '.join(sorted(distinct_providers))}) "
+            "— when you offer two of these to the caller, say which doctor each one is with, don't just read times."
+            if len(distinct_providers) > 1
+            else ""
+        )
+        return "Available slots (use the slot_id exactly when booking):\n" + "\n".join(lines) + note
 
     @function_tool()
     async def book_appointment(
@@ -746,6 +753,11 @@ class SchedulerAgent(Agent):
             "ok",
             f"Texted {provider['name']} for approval (code {pending['short_code']}) — {when}",
         )
+        # A booking pending a provider's personal sign-off is real front-desk work waiting to
+        # happen — whether or not the caller also happens to trigger request_callback — so it
+        # always belongs on the dashboard's worklist, not only when the model separately decides
+        # to escalate.
+        store.flag_needs_human(self.shared.conversation_id)
         return (
             f"This needs {provider['name']}'s personal confirmation before it's booked — I've just texted "
             "them about it. Let the caller know we'll follow up directly (by text, if they gave a mobile "

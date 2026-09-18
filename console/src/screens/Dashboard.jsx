@@ -61,8 +61,31 @@ function fmtDuration(seconds) {
   return `${m}m ${String(s).padStart(2, "0")}s`;
 }
 
+// started_at is a naive practice-local wall-clock string (see formatPracticeLocal above) — diffing
+// it against Date.now() directly (a real UTC instant) would be off by the Pacific/UTC offset.
+// Encode "now" the same artificial way (Pacific wall-clock, read as if it were UTC) so both sides
+// of the subtraction use the same trick and the offset cancels out.
+function practiceNowAsUtcMs() {
+  const parts = new Intl.DateTimeFormat("en-US", {
+    timeZone: "America/Los_Angeles",
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+    second: "2-digit",
+    hour12: false,
+  }).formatToParts(new Date());
+  const get = (type) => Number(parts.find((p) => p.type === type)?.value ?? 0);
+  return Date.UTC(get("year"), get("month") - 1, get("day"), get("hour") % 24, get("minute"), get("second"));
+}
+
 function fmtAgo(iso) {
-  const mins = Math.max(0, Math.round((Date.now() - new Date(iso.endsWith("Z") ? iso : iso + "Z")) / 60000));
+  const m = iso.match(/^(\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2})/);
+  if (!m) return "";
+  const [y, mo, d, h, mi] = m.slice(1).map(Number);
+  const eventMs = Date.UTC(y, mo - 1, d, h, mi);
+  const mins = Math.max(0, Math.round((practiceNowAsUtcMs() - eventMs) / 60000));
   if (mins < 60) return `${mins} min ago`;
   const hrs = Math.floor(mins / 60);
   return `${hrs} hr ${mins % 60} min ago`;
@@ -194,6 +217,7 @@ export default function Dashboard() {
   const [search, setSearch] = useState("");
   const [agentFilter, setAgentFilter] = useState("all");
   const [sort, setSort] = useState({ key: "started_at", dir: "desc" });
+  const [handoffPage, setHandoffPage] = useState(0);
 
   const applyPreset = (key) => {
     const p = RANGE_PRESETS.find((r) => r.key === key);
@@ -216,6 +240,17 @@ export default function Dashboard() {
       clearInterval(id);
     };
   }, [range.from, range.to]);
+
+  useEffect(() => {
+    setHandoffPage(0);
+  }, [range.from, range.to]);
+
+  const HANDOFF_PAGE_SIZE = 5;
+  const handoffPageCount = data ? Math.max(1, Math.ceil(data.callback_queue.length / HANDOFF_PAGE_SIZE)) : 1;
+  const clampedHandoffPage = Math.min(handoffPage, handoffPageCount - 1);
+  const pagedHandoffs = data
+    ? data.callback_queue.slice(clampedHandoffPage * HANDOFF_PAGE_SIZE, (clampedHandoffPage + 1) * HANDOFF_PAGE_SIZE)
+    : [];
 
   const maxHourCount = useMemo(() => (data ? Math.max(1, ...CHART_HOURS.map((h) => data.calls_by_hour[h])) : 1), [data]);
   const peakHour = useMemo(() => {
@@ -368,29 +403,32 @@ export default function Dashboard() {
             <div className="flex items-center gap-2">
               <PhoneIncoming size={16} style={{ color: C.rust }} />
               <h2 className="text-base font-semibold" style={{ color: C.ink }}>
-                Needs a callback
+                Pending
               </h2>
               <Pill tone="bad">{data.callback_queue.length} open</Pill>
             </div>
             <span className="text-xs" style={{ color: C.rust }}>
-              Call back with context — the agent already gathered the details below.
+              Waiting on a callback or a provider's confirmation — newest first.
             </span>
           </div>
           <div>
-            {data.callback_queue.map((h, i) => (
+            {pagedHandoffs.map((h, i) => (
               <div key={h.id} className="px-5 py-3.5 flex items-start justify-between gap-4" style={{ borderTop: i ? `1px solid #F0D5CE` : "none", background: C.white }}>
                 <div className="min-w-0">
                   <div className="flex items-center gap-2 flex-wrap">
                     <span className="text-sm font-semibold" style={{ color: C.text }}>
                       {h.patient_name || h.from}
                     </span>
+                    <Pill tone={h.kind === "pending_approval" ? "warn" : "bad"}>
+                      {h.kind === "pending_approval" ? "Awaiting provider" : "Callback needed"}
+                    </Pill>
                     {h.reason_category && <Pill tone={REASON_TONE[h.reason_category]}>{REASON_LABEL[h.reason_category]}</Pill>}
                   </div>
                   <div className="text-xs mt-0.5" style={{ color: C.muted }}>
                     {fmtTimeOnly(h.started_at)} · {fmtAgo(h.started_at)}
                   </div>
                   <p className="text-sm mt-1.5" style={{ color: C.text }}>
-                    {h.handoff_notes || h.summary || "No notes captured for this handoff."}
+                    {h.description || h.handoff_notes || h.summary || "No notes captured for this handoff."}
                   </p>
                 </div>
                 <div className="flex items-center gap-2 shrink-0">
@@ -404,6 +442,28 @@ export default function Dashboard() {
               </div>
             ))}
           </div>
+          {handoffPageCount > 1 && (
+            <div
+              className="px-5 py-2.5 flex items-center justify-between gap-3"
+              style={{ borderTop: "1px solid #F0D5CE", background: C.white }}
+            >
+              <span className="text-xs" style={{ color: C.muted }}>
+                Page {clampedHandoffPage + 1} of {handoffPageCount}
+              </span>
+              <div className="flex items-center gap-2">
+                <Btn small onClick={() => setHandoffPage((p) => Math.max(0, p - 1))} disabled={clampedHandoffPage === 0}>
+                  Previous
+                </Btn>
+                <Btn
+                  small
+                  onClick={() => setHandoffPage((p) => Math.min(handoffPageCount - 1, p + 1))}
+                  disabled={clampedHandoffPage === handoffPageCount - 1}
+                >
+                  Next
+                </Btn>
+              </div>
+            </div>
+          )}
         </Card>
       )}
 

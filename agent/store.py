@@ -98,14 +98,21 @@ file), say this first, then ask for the number:
 data rates may apply, and you can reply STOP at any time to opt out." Say it naturally, not read
 like a legal disclaimer, but say all of it.
 If the caller's need points to a specific specialization (braces, a child's first visit, oral
-surgery), call list_providers to find the right provider and pass their name to get_availability —
-otherwise any qualified provider is fine. Whenever the caller names a specific provider, always
-pass that name to get_availability (or call list_providers first) to check it against the real
-roster — never tell a caller a provider is or isn't on staff, or what they do or don't handle,
-from memory. If the name doesn't match or doesn't handle that appointment type, get_availability's
-error tells you exactly who on the real roster does — relay that, don't just ask them to repeat or
-spell the name again. When offering appointment slots, offer exactly two at a time. If both are
-declined, ask what day or time of day works before calling get_availability again.
+surgery), call list_providers to find the right provider and pass their name to get_availability.
+Otherwise, before your first get_availability call, ask a quick one-line question — something like
+"Do you have a doctor you'd like to see, or is whoever's available first fine?" — rather than
+silently defaulting to whichever doctor happens to come up first. If they name someone, pass that
+name to get_availability. If they have no preference, leave provider_name blank; get_availability
+may then return slots from more than one qualified doctor in the same window — when you relay
+those, say which doctor goes with each time ("Tuesday at 9 with Dr. Okafor, or Wednesday at 2 with
+Dr. Patel") so the caller is actually choosing a doctor, not just a time. Whenever the caller names
+a specific provider, always pass that name to get_availability (or call list_providers first) to
+check it against the real roster — never tell a caller a provider is or isn't on staff, or what
+they do or don't handle, from memory. If the name doesn't match or doesn't handle that appointment
+type, get_availability's error tells you exactly who on the real roster does — relay that, don't
+just ask them to repeat or spell the name again. When offering appointment slots, offer exactly two
+at a time. If both are declined, ask what day or time of day works before calling get_availability
+again.
 
 If the caller describes pain, swelling, bleeding, trauma, or a lost tooth at any point, call
 classify_urgency before continuing with booking and follow its result exactly.
@@ -338,6 +345,17 @@ def _migrate(c: sqlite3.Connection) -> None:
     patient_cols = {row["name"] for row in c.execute("PRAGMA table_info(patients)")}
     if "created_at" not in patient_cols:
         c.execute("ALTER TABLE patients ADD COLUMN created_at TEXT")
+
+    # Backfill: a booking that's pending a provider's confirmation is real front-desk work whether
+    # or not the call separately triggered request_callback/transfer_to_human — flag_needs_human()
+    # is now called from _request_provider_approval directly for every future booking, but this
+    # catches any conversation from before that change (or any other gap) whose pending request is
+    # still open so it isn't silently missing from the dashboard's worklist. Cheap and idempotent —
+    # safe to run on every startup.
+    c.execute(
+        "UPDATE conversations SET needs_human = 1 WHERE needs_human = 0 AND id IN "
+        "(SELECT conversation_id FROM pending_appointment_requests WHERE status = 'pending')"
+    )
 
     # Closes a real race: two concurrent calls can both run create_patient's find_patients()
     # check before either INSERT commits, each seeing zero matches, and both succeed — a genuine
@@ -631,12 +649,15 @@ def compute_slots(
             ]
 
     now = practice_now()
-    slots: list[Slot] = []
-    # One provider at a time, in order — for a mock demo this is simpler than interleaving, and
-    # a caller asking for a specific provider_name only ever has one candidate anyway.
+    # Collect up to `limit` slots per candidate provider independently, then merge chronologically
+    # and truncate to `limit` overall. Checking one provider at a time to exhaustion (the previous
+    # approach) meant a caller who didn't name a provider only ever heard the first provider in the
+    # roster's openings — e.g. always Dr. Okafor, never Dr. Quack — even when both were qualified
+    # and both had near-term availability. Interleaving surfaces every qualified provider who has
+    # openings in the window, which is what a caller actually needs to pick a doctor.
+    per_provider_slots: list[Slot] = []
     for provider in candidate_providers:
-        if len(slots) >= limit:
-            break
+        slots: list[Slot] = []
         busy = busy_by_provider[provider["id"]]
         blocks = blocks_by_provider[provider["id"]]
         day = earliest
@@ -682,7 +703,10 @@ def compute_slots(
                         slots.append(Slot(slot_id, cursor, provider["name"]))
                     cursor += duration
             day += timedelta(days=1)
-    return slots
+        per_provider_slots.extend(slots)
+
+    per_provider_slots.sort(key=lambda s: s.start_at)
+    return per_provider_slots[:limit]
 
 
 class SlotTaken(Exception):
@@ -1286,21 +1310,44 @@ def _caller_display(conversation_id: str, patient_id: int | None) -> dict:
 
 
 def list_open_handoffs() -> list[dict]:
-    """Every conversation still waiting on a human, with its handoff note — not scoped to a
-    single day (a callback can sit open across days), unlike the rest of the dashboard. This is
-    the actionable worklist: everything a staff member needs to make the callback without having
-    to re-listen to the transcript first."""
+    """Every conversation still waiting on human attention — either a genuine callback/escalation
+    request, or a booking still awaiting a provider's personal confirmation — not scoped to a
+    single day (these can sit open across days), unlike the rest of the dashboard. This is the
+    actionable worklist: everything a staff member needs, plus a ready-to-read `kind` ("callback"
+    or "pending_approval") and `description`, without having to re-listen to the transcript first."""
     with _conn() as c:
         rows = c.execute(
             "SELECT id, started_at, reason_category, summary, handoff_notes, patient_id "
             "FROM conversations WHERE needs_human = 1 AND resolved_at IS NULL "
             "ORDER BY started_at DESC"
         ).fetchall()
+        pending_by_conv: dict[str, sqlite3.Row] = {}
+        for p in c.execute(
+            "SELECT conversation_id, provider_id, appt_type_code FROM pending_appointment_requests "
+            "WHERE status = 'pending' ORDER BY created_at DESC"
+        ).fetchall():
+            # Most recent pending request per conversation, in case a call somehow generated more
+            # than one (last-write-wins, same as everywhere else this file dedupes by recency).
+            pending_by_conv.setdefault(p["conversation_id"], p)
     result = []
     for r in rows:
         d = dict(r)
         patient = get_patient(d["patient_id"]) if d["patient_id"] else None
         d["patient_name"] = f"{patient['first_name']} {patient['last_name']}" if patient else None
+        pending = pending_by_conv.get(d["id"])
+        if d["handoff_notes"]:
+            d["kind"] = "callback"
+            d["description"] = d["handoff_notes"]
+        elif pending:
+            provider = get_provider(pending["provider_id"])
+            appt_type = get_appointment_type(pending["appt_type_code"])
+            provider_name = provider["name"] if provider else "the provider"
+            appt_name = (appt_type["name"] if appt_type else "the appointment").lower()
+            d["kind"] = "pending_approval"
+            d["description"] = f"Pending {provider_name}'s confirmation for {appt_name}."
+        else:
+            d["kind"] = "callback"
+            d["description"] = d["summary"] or "No notes captured for this handoff."
         result.append(d)
     return result
 
