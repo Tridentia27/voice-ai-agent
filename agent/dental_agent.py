@@ -419,6 +419,7 @@ class SchedulerAgent(Agent):
         if len(matches) == 1:
             patient_id = matches[0].id
             self.shared.matched_patient_id = patient_id
+            store.set_conversation_patient(self.shared.conversation_id, patient_id)
             detail = f"Matched patient #{patient_id} ({first_name} {last_name[0]}.)"
             _record(self.shared, "lookup_patient", {"first_name": first_name, "last_name": last_name}, "ok", detail)
 
@@ -511,6 +512,7 @@ class SchedulerAgent(Agent):
         result = store.create_patient(first_name, last_name, date_of_birth, mobile_phone, email, insurance_carrier)
         patient_id = result["patient_id"]
         self.shared.matched_patient_id = patient_id
+        store.set_conversation_patient(self.shared.conversation_id, patient_id)
         if not result["created"]:
             _record(
                 self.shared,

@@ -36,6 +36,8 @@ services:
         sync: false
       - key: PUBLIC_BASE_URL
         value: https://squawkvoice-dental.onrender.com
+      - key: PRACTICE_PHONE_NUMBER
+        value: "+14844818890"
       - key: SMTP_HOST
         sync: false
       - key: SMTP_PORT

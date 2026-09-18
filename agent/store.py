@@ -201,7 +201,8 @@ CREATE TABLE IF NOT EXISTS conversations (
     needs_human INTEGER NOT NULL DEFAULT 0,
     reason_category TEXT,
     resolved_at TEXT,
-    handoff_notes TEXT
+    handoff_notes TEXT,
+    patient_id INTEGER REFERENCES patients(id)
 );
 
 CREATE TABLE IF NOT EXISTS turns (
@@ -331,6 +332,8 @@ def _migrate(c: sqlite3.Connection) -> None:
         c.execute("ALTER TABLE conversations ADD COLUMN resolved_at TEXT")
     if "handoff_notes" not in conv_cols:
         c.execute("ALTER TABLE conversations ADD COLUMN handoff_notes TEXT")
+    if "patient_id" not in conv_cols:
+        c.execute("ALTER TABLE conversations ADD COLUMN patient_id INTEGER REFERENCES patients(id)")
 
     patient_cols = {row["name"] for row in c.execute("PRAGMA table_info(patients)")}
     if "created_at" not in patient_cols:
@@ -1078,6 +1081,14 @@ def mark_conversation_resolved(conversation_id: str) -> None:
         c.execute("UPDATE conversations SET resolved_at = ? WHERE id = ?", (practice_now().isoformat(), conversation_id))
 
 
+def set_conversation_patient(conversation_id: str, patient_id: int) -> None:
+    """Links a call to the patient it turned out to be about, the moment lookup_patient or
+    create_patient resolves one — lets the dashboard show a real name/chart number for a call
+    instead of just a bare phone number."""
+    with _conn() as c:
+        c.execute("UPDATE conversations SET patient_id = ? WHERE id = ?", (patient_id, conversation_id))
+
+
 def set_handoff_notes(conversation_id: str, notes: str) -> None:
     """Overwrites (not appends) the handoff note for a conversation — later calls have more
     complete context than earlier ones in the same call, so the freshest note wins rather than
@@ -1218,6 +1229,62 @@ BASELINE_NO_SHOW_RATE = 0.15  # commonly-cited industry-average dental no-show r
 AI_ASSISTED_NO_SHOW_RATE = 0.08  # commonly-cited well-managed-practice no-show rate
 
 
+# The number callers actually dial — set via env var since it isn't stored anywhere else in this
+# app (the real binding lives in LiveKit's own SIP trunk config, not our database). Used only for
+# display in the call-history "To" column.
+PRACTICE_PHONE_E164 = os.environ.get("PRACTICE_PHONE_NUMBER", "+14844818890")
+
+_CALLER_ROOM_RE = re.compile(r"^call-_(\+\d{8,15})_")
+
+
+def _format_phone_display(e164: str) -> str:
+    """+12144039079 -> +1 (214) 403-9079. Falls back to the raw string for anything that isn't a
+    plain 11-digit US/Canada number rather than guessing at other countries' formatting."""
+    digits = e164.lstrip("+")
+    if len(digits) == 11 and digits[0] == "1":
+        return f"+1 ({digits[1:4]}) {digits[4:7]}-{digits[7:]}"
+    return e164
+
+
+PRACTICE_PHONE_DISPLAY = _format_phone_display(PRACTICE_PHONE_E164)
+
+
+def _last_agent_for(conversation_id: str) -> str | None:
+    """Which of our internal agents (front_desk / scheduler / emergency_transfer) was active most
+    recently in this call — used for the call-history table's agent filter. A call that never
+    got handed off just stays "front_desk"; this reads it off the real turn log rather than
+    tracking a separate "primary agent" field."""
+    with _conn() as c:
+        row = c.execute(
+            "SELECT agent FROM turns WHERE conversation_id = ? ORDER BY seq DESC LIMIT 1", (conversation_id,)
+        ).fetchone()
+    return row["agent"] if row else None
+
+
+def _caller_display(conversation_id: str, patient_id: int | None) -> dict:
+    """What the call-history table and callback queue show for "who called": a real caller phone
+    number when this was a genuine PSTN call (parsed from the room name LiveKit's dispatch rule
+    generates, e.g. "call-_+12144039079_xyz" — there's no separate caller-ID field anywhere else
+    to pull this from), the patient's name + chart number if one got identified during the call,
+    or an honest "no match" / "internal test call" label rather than fabricating either."""
+    phone_match = _CALLER_ROOM_RE.match(conversation_id)
+    from_number = _format_phone_display(phone_match.group(1)) if phone_match else None
+
+    caption = None
+    if patient_id is not None:
+        patient = get_patient(patient_id)
+        if patient:
+            caption = f"{patient['first_name']} {patient['last_name']} · chart #{patient_id}"
+    if caption is None:
+        caption = "No caller ID match" if from_number else "Internal test call"
+
+    return {
+        "from": from_number or "Browser test call",
+        "to": PRACTICE_PHONE_DISPLAY,
+        "caption": caption,
+    }
+
+
 def list_open_handoffs() -> list[dict]:
     """Every conversation still waiting on a human, with its handoff note — not scoped to a
     single day (a callback can sit open across days), unlike the rest of the dashboard. This is
@@ -1225,11 +1292,17 @@ def list_open_handoffs() -> list[dict]:
     to re-listen to the transcript first."""
     with _conn() as c:
         rows = c.execute(
-            "SELECT id, started_at, reason_category, summary, handoff_notes "
+            "SELECT id, started_at, reason_category, summary, handoff_notes, patient_id "
             "FROM conversations WHERE needs_human = 1 AND resolved_at IS NULL "
             "ORDER BY started_at DESC"
         ).fetchall()
-    return [dict(r) for r in rows]
+    result = []
+    for r in rows:
+        d = dict(r)
+        patient = get_patient(d["patient_id"]) if d["patient_id"] else None
+        d["patient_name"] = f"{patient['first_name']} {patient['last_name']}" if patient else None
+        result.append(d)
+    return result
 
 
 def get_dashboard_metrics(day: date) -> dict:
@@ -1245,7 +1318,8 @@ def get_dashboard_metrics(day: date) -> dict:
 
     with _conn() as c:
         calls = c.execute(
-            "SELECT id, outcome, needs_human, resolved_at, reason_category, summary, started_at "
+            "SELECT id, outcome, needs_human, resolved_at, reason_category, summary, started_at, "
+            "ended_at, patient_id "
             "FROM conversations WHERE started_at >= ? AND started_at < ? ORDER BY started_at",
             (day_start_iso, day_end_iso),
         ).fetchall()
@@ -1299,6 +1373,12 @@ def get_dashboard_metrics(day: date) -> dict:
     blended_rate = (completed_value / (completed_total_minutes / 60)) if completed_total_minutes else (rate["DDS"] + rate["RDH"]) / 2
     benchmark_incremental_value = benchmark_incremental_minutes / 60 * blended_rate
 
+    callback_queue = list_open_handoffs()
+    oldest_waiting_minutes = None
+    if callback_queue:
+        oldest_started = min(datetime.fromisoformat(h["started_at"]) for h in callback_queue)
+        oldest_waiting_minutes = round((practice_now() - oldest_started).total_seconds() / 60)
+
     return {
         "date": day.isoformat(),
         "calls_answered": calls_answered,
@@ -1306,6 +1386,7 @@ def get_dashboard_metrics(day: date) -> dict:
         "new_patients": new_patients,
         "needs_human_total": needs_human_total,
         "needs_human_open": needs_human_open,
+        "oldest_waiting_minutes": oldest_waiting_minutes,
         "calls_by_hour": calls_by_hour,
         "reason_breakdown": reason_breakdown,
         "chair_time": {
@@ -1320,17 +1401,26 @@ def get_dashboard_metrics(day: date) -> dict:
             {
                 "id": r["id"],
                 "started_at": r["started_at"],
+                "duration_seconds": (
+                    round((datetime.fromisoformat(r["ended_at"]) - datetime.fromisoformat(r["started_at"])).total_seconds())
+                    if r["ended_at"]
+                    else None
+                ),
                 "outcome": r["outcome"],
                 "needs_human": bool(r["needs_human"]),
                 "resolved": bool(r["resolved_at"]),
                 "reason_category": r["reason_category"],
                 "summary": r["summary"],
+                "agent": _last_agent_for(r["id"]),
+                **_caller_display(r["id"], r["patient_id"]),
             }
             for r in reversed(calls)
         ],
         # Not day-scoped, unlike everything above — a callback can still be open days later, so
         # this is the full current worklist, not "today's."
-        "callback_queue": list_open_handoffs(),
+        "callback_queue": [
+            {**h, **_caller_display(h["id"], h["patient_id"])} for h in callback_queue
+        ],
     }
 
 
