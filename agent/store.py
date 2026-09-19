@@ -607,6 +607,32 @@ def _subtract_interval(
     return result
 
 
+def _day_windows(day: date, blocks: list[tuple[str, datetime, datetime]]) -> list[tuple[datetime, datetime]]:
+    """The bookable windows for one provider on one calendar day: business hours on weekdays,
+    nothing on weekends, then the provider's own block overrides adjust that — 'available' blocks
+    add windows outside the default (an extra Saturday clinic, a later evening), 'unavailable'
+    blocks carve windows out (a lunch break, a day off) regardless of whether they fall inside or
+    outside the default hours. Shared by compute_slots (finding open appointment slots) and the
+    calendar view (computing open chair time) so the two can never silently disagree about what
+    counts as "open"."""
+    day_start = datetime.combine(day, datetime.min.time())
+    day_end = day_start + timedelta(days=1)
+    windows = (
+        [(day_start.replace(hour=BUSINESS_START_HOUR), day_start.replace(hour=BUSINESS_END_HOUR))]
+        if day.weekday() < 5
+        else []
+    )
+    for kind, b_start, b_end in blocks:
+        if b_end <= day_start or b_start >= day_end:
+            continue
+        if kind == "available":
+            windows.append((max(b_start, day_start), min(b_end, day_end)))
+    for kind, b_start, b_end in blocks:
+        if kind == "unavailable":
+            windows = _subtract_interval(windows, b_start, b_end)
+    return windows
+
+
 def compute_slots(
     appt_type_code: str,
     earliest: date,
@@ -662,26 +688,7 @@ def compute_slots(
         blocks = blocks_by_provider[provider["id"]]
         day = earliest
         while day <= latest and len(slots) < limit:
-            day_start = datetime.combine(day, datetime.min.time())
-            day_end = day_start + timedelta(days=1)
-            # Default schedule: business hours on weekdays, nothing on weekends — then a
-            # provider's own overrides adjust that per day. 'available' blocks add windows outside
-            # the default (an extra Saturday clinic, a later evening); 'unavailable' blocks carve
-            # windows out (a lunch break, a day off) regardless of whether they fall inside or
-            # outside the default hours.
-            windows = (
-                [(day_start.replace(hour=BUSINESS_START_HOUR), day_start.replace(hour=BUSINESS_END_HOUR))]
-                if day.weekday() < 5
-                else []
-            )
-            for kind, b_start, b_end in blocks:
-                if b_end <= day_start or b_start >= day_end:
-                    continue
-                if kind == "available":
-                    windows.append((max(b_start, day_start), min(b_end, day_end)))
-            for kind, b_start, b_end in blocks:
-                if kind == "unavailable":
-                    windows = _subtract_interval(windows, b_start, b_end)
+            windows = _day_windows(day, blocks)
 
             for w_start, w_end in windows:
                 cursor = w_start
@@ -1352,6 +1359,138 @@ def list_open_handoffs() -> list[dict]:
     return result
 
 
+def get_calendar_day(day: date) -> dict:
+    """Everything the console's Calendar screen needs for one day, laid out by provider
+    ("operatory"): every real appointment (every one of which was booked through this agent — there
+    is no manual-entry path in this app), every booking still awaiting a provider's personal
+    confirmation (not yet a real appointments row — its time comes from its slot_id), and real
+    open-chair-time/utilization figures computed off the same business-hours + block logic
+    compute_slots uses, so the two can't disagree about what counts as open."""
+    day_start = datetime.combine(day, datetime.min.time())
+    day_end = day_start + timedelta(days=1)
+    with _conn() as c:
+        providers = [dict(r) for r in c.execute("SELECT * FROM providers ORDER BY id").fetchall()]
+        appt_rows = c.execute(
+            "SELECT a.*, p.first_name, p.last_name, t.name AS appt_type_name, t.is_urgent_slot "
+            "FROM appointments a JOIN patients p ON p.id = a.patient_id "
+            "JOIN appointment_types t ON t.code = a.appt_type_code "
+            "WHERE a.start_at < ? AND a.end_at > ? AND a.status != 'cancelled' "
+            "ORDER BY a.start_at",
+            (day_end.isoformat(), day_start.isoformat()),
+        ).fetchall()
+        pending_rows = c.execute(
+            "SELECT r.*, p.first_name, p.last_name, t.name AS appt_type_name, t.minutes "
+            "FROM pending_appointment_requests r JOIN patients p ON p.id = r.patient_id "
+            "JOIN appointment_types t ON t.code = r.appt_type_code "
+            "WHERE r.status = 'pending' ORDER BY r.created_at DESC"
+        ).fetchall()
+        blocks_by_provider: dict[int, list[tuple[str, datetime, datetime]]] = {}
+        for provider in providers:
+            blocks_by_provider[provider["id"]] = [
+                (r["kind"], datetime.fromisoformat(r["start_at"]), datetime.fromisoformat(r["end_at"]))
+                for r in c.execute(
+                    "SELECT kind, start_at, end_at FROM provider_blocks WHERE provider_id = ?",
+                    (provider["id"],),
+                ).fetchall()
+            ]
+
+    appointments = []
+    for r in appt_rows:
+        d = dict(r)
+        d["patient_name"] = f"{d.pop('first_name')} {d.pop('last_name')}"
+        appointments.append(d)
+
+    pending = []
+    for r in pending_rows:
+        d = dict(r)
+        try:
+            provider_id, start_at, _ = parse_slot_id(d["slot_id"], d["appt_type_code"])
+        except (ValueError, KeyError):
+            continue
+        if not (day_start <= start_at < day_end):
+            continue
+        d["provider_id"] = provider_id
+        d["start_at"] = start_at.isoformat()
+        d["end_at"] = (start_at + timedelta(minutes=d["minutes"])).isoformat()
+        d["patient_name"] = f"{d.pop('first_name')} {d.pop('last_name')}"
+        pending.append(d)
+
+    booked_minutes_by_provider: dict[int, float] = {}
+    for a in appointments:
+        start = datetime.fromisoformat(a["start_at"])
+        end = datetime.fromisoformat(a["end_at"])
+        overlap_start, overlap_end = max(start, day_start), min(end, day_end)
+        booked_minutes_by_provider[a["provider_id"]] = booked_minutes_by_provider.get(
+            a["provider_id"], 0
+        ) + max(0, (overlap_end - overlap_start).total_seconds() / 60)
+
+    total_open_minutes = 0.0
+    total_window_minutes = 0.0
+    for provider in providers:
+        windows = _day_windows(day, blocks_by_provider[provider["id"]])
+        window_minutes = sum((w_end - w_start).total_seconds() / 60 for w_start, w_end in windows)
+        total_window_minutes += window_minutes
+        total_open_minutes += max(0, window_minutes - booked_minutes_by_provider.get(provider["id"], 0))
+
+    utilization_pct = (
+        round(100 * (total_window_minutes - total_open_minutes) / total_window_minutes, 1)
+        if total_window_minutes > 0
+        else 0.0
+    )
+
+    # Unavailable blocks (a lunch break, a day off) clipped to this day, for the grid to shade —
+    # 'available' blocks aren't shown as their own cells since they just widen the normal window.
+    blocked = []
+    for provider in providers:
+        for kind, b_start, b_end in blocks_by_provider[provider["id"]]:
+            if kind != "unavailable":
+                continue
+            overlap_start, overlap_end = max(b_start, day_start), min(b_end, day_end)
+            if overlap_start < overlap_end:
+                blocked.append(
+                    {
+                        "provider_id": provider["id"],
+                        "start_at": overlap_start.isoformat(),
+                        "end_at": overlap_end.isoformat(),
+                    }
+                )
+
+    return {
+        "date": day.isoformat(),
+        "providers": providers,
+        "appointments": appointments,
+        "pending_requests": pending,
+        "blocked": blocked,
+        "stats": {
+            "appointments_total": len(appointments),
+            "unconfirmed": len(pending),
+            "open_chair_minutes": round(total_open_minutes),
+            "chair_utilization_pct": utilization_pct,
+        },
+    }
+
+
+def get_calendar_summary(date_from: date, date_to: date) -> list[dict]:
+    """Real appointment counts per day across the whole practice, for the calendar's Week/Month
+    views — a much cheaper query than running get_calendar_day's full per-provider breakdown once
+    per day just to draw a count badge."""
+    day_start = datetime.combine(date_from, datetime.min.time())
+    day_end = datetime.combine(date_to, datetime.min.time()) + timedelta(days=1)
+    with _conn() as c:
+        rows = c.execute(
+            "SELECT date(start_at) AS day, COUNT(*) AS count FROM appointments "
+            "WHERE start_at >= ? AND start_at < ? AND status != 'cancelled' GROUP BY date(start_at)",
+            (day_start.isoformat(), day_end.isoformat()),
+        ).fetchall()
+    counts = {r["day"]: r["count"] for r in rows}
+    result = []
+    d = date_from
+    while d <= date_to:
+        result.append({"date": d.isoformat(), "count": counts.get(d.isoformat(), 0)})
+        d += timedelta(days=1)
+    return result
+
+
 def get_dashboard_metrics(date_from: date, date_to: date | None = None) -> dict:
     """Everything the console's Dashboard screen needs for a range of calendar days (inclusive,
     date_from through date_to — a single day when date_to is omitted), in the practice's own
@@ -1825,7 +1964,7 @@ def create_pending_request(
             "INSERT INTO pending_appointment_requests "
             "(short_code, conversation_id, patient_id, provider_id, appt_type_code, slot_id, note, status, created_at) "
             "VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', ?)",
-            (short_code, conversation_id, patient_id, provider_id, appt_type_code, slot_id, note, datetime.now().isoformat()),
+            (short_code, conversation_id, patient_id, provider_id, appt_type_code, slot_id, note, practice_now().isoformat()),
         )
         return {"id": cur.lastrowid, "short_code": short_code}
 
@@ -1834,7 +1973,7 @@ def _row_to_pending(row: sqlite3.Row) -> dict:
     d = dict(row)
     if d["status"] == "pending":
         created = datetime.fromisoformat(d["created_at"])
-        if datetime.now() - created > timedelta(hours=PENDING_REQUEST_EXPIRY_HOURS):
+        if practice_now() - created > timedelta(hours=PENDING_REQUEST_EXPIRY_HOURS):
             d["status"] = "expired"
     return d
 
@@ -1857,7 +1996,7 @@ def resolve_pending_request(request_id: int, status: str) -> None:
     with _conn() as c:
         c.execute(
             "UPDATE pending_appointment_requests SET status = ?, resolved_at = ? WHERE id = ?",
-            (status, datetime.now().isoformat(), request_id),
+            (status, practice_now().isoformat(), request_id),
         )
 
 

@@ -41,6 +41,9 @@ export const api = {
     const s = qs.toString();
     return req(`/api/dashboard${s ? `?${s}` : ""}`);
   },
+  getCalendar: (date) => req(`/api/calendar${date ? `?date=${encodeURIComponent(date)}` : ""}`),
+  getCalendarSummary: (dateFrom, dateTo) =>
+    req(`/api/calendar/summary?date_from=${encodeURIComponent(dateFrom)}&date_to=${encodeURIComponent(dateTo)}`),
   resolveConversation: (id) => req(`/api/conversations/${encodeURIComponent(id)}/resolve`, { method: "PUT" }),
   listPendingAttendance: () => req("/api/appointments/pending-attendance"),
   markAttendance: (id, attended) =>

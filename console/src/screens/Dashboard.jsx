@@ -93,6 +93,18 @@ function fmtAgo(iso) {
 
 function CallDetailModal({ conversationId, onClose, onResolve }) {
   const [detail, setDetail] = useState(null);
+  const [showRaw, setShowRaw] = useState(false);
+
+  const triageByTurnSeq = useMemo(() => {
+    if (!detail) return {};
+    // Best-effort alignment: show a triage marker right after the turn whose text matches.
+    const map = {};
+    for (const t of detail.triage_events) {
+      const turn = detail.turns.find((tt) => tt.text.includes(t.utterance.slice(0, 20)));
+      if (turn) map[turn.seq] = t;
+    }
+    return map;
+  }, [detail]);
 
   useEffect(() => {
     let cancelled = false;
@@ -154,25 +166,50 @@ function CallDetailModal({ conversationId, onClose, onResolve }) {
             </div>
           )}
           {detail?.turns.map((t) => (
-            <div key={t.id} className={t.speaker === "agent" ? "flex justify-start" : "flex justify-end"}>
-              <div
-                className="max-w-[85%] rounded-xl px-3 py-2 text-sm whitespace-pre-line"
-                style={{ background: t.speaker === "agent" ? C.mint : C.mintPale, border: `1px solid ${C.line}`, color: C.text }}
-              >
-                <div className="text-[10px] font-semibold mb-0.5 uppercase tracking-wide" style={{ color: t.speaker === "agent" ? C.teal : C.muted }}>
-                  {t.speaker === "agent" ? AGENT_LABEL[t.agent] || t.agent : "Patient"}
+            <div key={t.id}>
+              <div className={t.speaker === "agent" ? "flex justify-start" : "flex justify-end"}>
+                <div
+                  className="max-w-[85%] rounded-xl px-3 py-2 text-sm whitespace-pre-line"
+                  style={{ background: t.speaker === "agent" ? C.mint : C.mintPale, border: `1px solid ${C.line}`, color: C.text }}
+                >
+                  <div className="text-[10px] font-semibold mb-0.5 uppercase tracking-wide" style={{ color: t.speaker === "agent" ? C.teal : C.muted }}>
+                    {t.speaker === "agent" ? AGENT_LABEL[t.agent] || t.agent : "Patient"}
+                  </div>
+                  {t.text}
                 </div>
-                {t.text}
               </div>
+              {triageByTurnSeq[t.seq] && (
+                <div
+                  className="flex items-center gap-2 text-xs px-3 py-1.5 rounded-lg mt-2"
+                  style={{
+                    background: triageByTurnSeq[t.seq].level === "EMERGENT" ? C.rustSoft : C.amberSoft,
+                    color: triageByTurnSeq[t.seq].level === "EMERGENT" ? C.rust : C.amberInk,
+                  }}
+                >
+                  <AlertTriangle size={13} />
+                  <strong>Triage: {triageByTurnSeq[t.seq].level}</strong>
+                  <span>
+                    · {triageByTurnSeq[t.seq].decided_by}
+                    {triageByTurnSeq[t.seq].matched_rule && triageByTurnSeq[t.seq].matched_rule !== "llm"
+                      ? ` (${triageByTurnSeq[t.seq].matched_rule})`
+                      : ""}
+                  </span>
+                </div>
+              )}
             </div>
           ))}
         </div>
 
         {detail && detail.actions.length > 0 && (
           <div className="px-5 py-4" style={{ borderTop: `1px solid ${C.line}`, background: C.mintPale }}>
-            <h3 className="text-xs font-semibold uppercase tracking-wide mb-3" style={{ color: C.muted }}>
-              What the agent did
-            </h3>
+            <div className="flex items-center justify-between mb-3">
+              <h3 className="text-xs font-semibold uppercase tracking-wide" style={{ color: C.muted }}>
+                What the agent did
+              </h3>
+              <button onClick={() => setShowRaw((v) => !v)} className="text-xs underline" style={{ color: C.muted }}>
+                {showRaw ? "Hide raw trace" : "Show raw trace"}
+              </button>
+            </div>
             <div className="space-y-2.5">
               {detail.actions.map((a) => (
                 <div key={a.id} className="flex gap-2">
@@ -182,8 +219,18 @@ function CallDetailModal({ conversationId, onClose, onResolve }) {
                   >
                     {a.result_status === "ok" ? <Check size={10} style={{ color: C.okFg }} /> : <AlertTriangle size={10} style={{ color: C.rust }} />}
                   </div>
-                  <div className="text-xs leading-snug" style={{ color: C.text }}>
-                    {a.detail}
+                  <div className="min-w-0">
+                    <div className="text-xs leading-snug" style={{ color: C.text }}>
+                      {a.detail}
+                    </div>
+                    {showRaw && (
+                      <pre
+                        className="text-xs mt-1 p-2 rounded overflow-x-auto"
+                        style={{ background: C.white, border: `1px solid ${C.line}`, color: C.muted }}
+                      >
+                        {JSON.stringify(JSON.parse(a.args || "{}"), null, 2)}
+                      </pre>
+                    )}
                   </div>
                 </div>
               ))}

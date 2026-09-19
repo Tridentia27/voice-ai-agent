@@ -116,6 +116,17 @@ def api_get_dashboard(date_from: Optional[str] = None, date_to: Optional[str] = 
     return store.get_dashboard_metrics(start, end)
 
 
+@app.get("/api/calendar")
+def api_get_calendar(date: Optional[str] = None):
+    day = _date.fromisoformat(date) if date else store.practice_today()
+    return store.get_calendar_day(day)
+
+
+@app.get("/api/calendar/summary")
+def api_get_calendar_summary(date_from: str, date_to: str):
+    return store.get_calendar_summary(_date.fromisoformat(date_from), _date.fromisoformat(date_to))
+
+
 class AttendanceUpdate(BaseModel):
     attended: bool
 
