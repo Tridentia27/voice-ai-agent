@@ -112,6 +112,9 @@ function AppointmentCard({ appt }) {
     20,
     (new Date(asUtcIso(appt.end_at.replace(" ", "T"))) - new Date(asUtcIso(appt.start_at.replace(" ", "T")))) / 60000
   );
+  const codes = appt.codes || [];
+  const secondaryCodes = codes.filter((c) => !c.is_primary);
+  const tooltip = [appt.note, ...codes.map((c) => `${c.code} — ${c.rationale}`)].filter(Boolean).join("\n");
   const style = {
     ...APPT_CARD_BASE,
     position: "absolute",
@@ -124,13 +127,21 @@ function AppointmentCard({ appt }) {
       : {}),
   };
   return (
-    <div style={style} title={appt.note || ""}>
+    <div style={style} title={tooltip}>
       <div className="text-xs font-semibold truncate" style={{ color: appt.is_urgent_slot ? C.rust : C.ink }}>
         {appt.patient_name}
         {appt.is_urgent_slot && " · Emergency"}
       </div>
-      <div className="text-[11px] truncate" style={{ color: appt.is_urgent_slot ? C.rust : C.muted }}>
-        {appt.appt_type_name}
+      <div className="text-[11px] truncate flex items-center gap-1" style={{ color: appt.is_urgent_slot ? C.rust : C.muted }}>
+        <span className="truncate">{appt.appt_type_name}</span>
+        {secondaryCodes.length > 0 && (
+          <span
+            className="shrink-0 px-1 rounded text-[10px] font-semibold"
+            style={{ background: C.amberSoft, color: C.amberInk }}
+          >
+            +{secondaryCodes.length}
+          </span>
+        )}
       </div>
       <div className="text-[11px]" style={{ color: appt.is_urgent_slot ? C.rust : C.muted }}>
         {fmtClock(appt.start_at)} – {fmtClock(appt.end_at)}
@@ -235,6 +246,12 @@ function DayGrid({ data }) {
           <span className="flex items-center gap-1.5">
             <span className="inline-block w-2.5 h-2.5 rounded-sm" style={{ background: C.rustSoft, border: `1px solid ${C.rust}` }} />
             Emergency
+          </span>
+          <span className="flex items-center gap-1.5">
+            <span className="px-1 rounded text-[10px] font-semibold" style={{ background: C.amberSoft, color: C.amberInk }}>
+              +N
+            </span>
+            Other codes mentioned in the call — hover for detail
           </span>
         </div>
       </div>

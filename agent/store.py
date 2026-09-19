@@ -181,7 +181,8 @@ CREATE TABLE IF NOT EXISTS appointments (
     status TEXT NOT NULL DEFAULT 'scheduled',
     note TEXT,
     created_at TEXT,
-    reminded_at TEXT
+    reminded_at TEXT,
+    conversation_id TEXT REFERENCES conversations(id)
 );
 
 -- A provider's own overrides to the default Mon-Fri business-hours schedule, set directly in the
@@ -209,7 +210,24 @@ CREATE TABLE IF NOT EXISTS conversations (
     reason_category TEXT,
     resolved_at TEXT,
     handoff_notes TEXT,
-    patient_id INTEGER REFERENCES patients(id)
+    patient_id INTEGER REFERENCES patients(id),
+    codes_extracted_at TEXT,
+    codes_extraction_attempts INTEGER NOT NULL DEFAULT 0
+);
+
+-- Every CDT code touching a call: one row per code, not per call — a visit can easily involve
+-- more than one (the code that was actually booked, plus anything else the patient mentioned).
+-- is_primary marks the one that was actually booked (appointments.appt_type_code, inserted
+-- alongside the appointment itself); everything else comes from the post-call transcript pass in
+-- server/code_extraction.py and is informational only — never used for scheduling.
+CREATE TABLE IF NOT EXISTS visit_codes (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    conversation_id TEXT NOT NULL REFERENCES conversations(id),
+    code TEXT NOT NULL,
+    description TEXT,
+    rationale TEXT,
+    is_primary INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS turns (
@@ -331,6 +349,8 @@ def _migrate(c: sqlite3.Connection) -> None:
         c.execute("ALTER TABLE appointments ADD COLUMN created_at TEXT")
     if "reminded_at" not in appt_cols:
         c.execute("ALTER TABLE appointments ADD COLUMN reminded_at TEXT")
+    if "conversation_id" not in appt_cols:
+        c.execute("ALTER TABLE appointments ADD COLUMN conversation_id TEXT REFERENCES conversations(id)")
 
     conv_cols = {row["name"] for row in c.execute("PRAGMA table_info(conversations)")}
     if "reason_category" not in conv_cols:
@@ -341,6 +361,10 @@ def _migrate(c: sqlite3.Connection) -> None:
         c.execute("ALTER TABLE conversations ADD COLUMN handoff_notes TEXT")
     if "patient_id" not in conv_cols:
         c.execute("ALTER TABLE conversations ADD COLUMN patient_id INTEGER REFERENCES patients(id)")
+    if "codes_extracted_at" not in conv_cols:
+        c.execute("ALTER TABLE conversations ADD COLUMN codes_extracted_at TEXT")
+    if "codes_extraction_attempts" not in conv_cols:
+        c.execute("ALTER TABLE conversations ADD COLUMN codes_extraction_attempts INTEGER NOT NULL DEFAULT 0")
 
     patient_cols = {row["name"] for row in c.execute("PRAGMA table_info(patients)")}
     if "created_at" not in patient_cols:
@@ -738,11 +762,22 @@ def parse_slot_id(slot_id: str, appt_type_code: str) -> tuple[int, datetime, dat
 
 
 def book_appointment(
-    patient_id: int, slot_id: str, appt_type_code: str, note: str = "", *, bypass_agent_gate: bool = False
+    patient_id: int,
+    slot_id: str,
+    appt_type_code: str,
+    note: str = "",
+    *,
+    bypass_agent_gate: bool = False,
+    conversation_id: str | None = None,
 ) -> dict:
     """bypass_agent_gate is for the one caller that isn't the agent itself: the SMS webhook, once a
     provider has personally approved a request for an appointment type the agent can't book on its
-    own. Never pass it from agent tool code — that would defeat the whole point of the gate."""
+    own. Never pass it from agent tool code — that would defeat the whole point of the gate.
+    conversation_id links the appointment back to the call that booked it (both real callers know
+    it — the agent has it on shared state, the SMS webhook has it on the pending request) and, when
+    given, also records the booked code itself as a visit_codes row (is_primary=1) — the same table
+    the post-call transcript pass writes secondary codes into, so a visit's full code list is
+    always one query, not a join across two different sources."""
     appt_type = get_appointment_type(appt_type_code)
     if appt_type is None or (not appt_type["agent_may_book"] and not bypass_agent_gate):
         raise ValueError(f"appointment type {appt_type_code} is not bookable by the agent")
@@ -757,10 +792,25 @@ def book_appointment(
         if conflict:
             raise SlotTaken(slot_id)
         cur = c.execute(
-            "INSERT INTO appointments (patient_id, provider_id, appt_type_code, start_at, end_at, status, note, created_at) "
-            "VALUES (?, ?, ?, ?, ?, 'scheduled', ?, ?)",
-            (patient_id, provider_id, appt_type_code, start_at.isoformat(), end_at.isoformat(), note, datetime.now().isoformat()),
+            "INSERT INTO appointments (patient_id, provider_id, appt_type_code, start_at, end_at, status, note, created_at, conversation_id) "
+            "VALUES (?, ?, ?, ?, ?, 'scheduled', ?, ?, ?)",
+            (
+                patient_id,
+                provider_id,
+                appt_type_code,
+                start_at.isoformat(),
+                end_at.isoformat(),
+                note,
+                datetime.now().isoformat(),
+                conversation_id,
+            ),
         )
+        if conversation_id:
+            c.execute(
+                "INSERT INTO visit_codes (conversation_id, code, description, rationale, is_primary, created_at) "
+                "VALUES (?, ?, ?, ?, 1, ?)",
+                (conversation_id, appt_type_code, appt_type["name"], "Booked directly.", practice_now().isoformat()),
+            )
         provider = c.execute("SELECT name FROM providers WHERE id = ?", (provider_id,)).fetchone()
         return {
             "appointment_id": cur.lastrowid,
@@ -1235,7 +1285,65 @@ def get_conversation(conversation_id: str) -> dict | None:
     result["turns"] = turns
     result["actions"] = actions
     result["triage_events"] = triage_events
+    result["visit_codes"] = get_visit_codes(conversation_id)
     return result
+
+
+def get_transcript_text(conversation_id: str) -> str:
+    """Plain "Speaker: text" transcript for feeding to the post-call code-extraction prompt — the
+    same turns the console shows, just flattened to text instead of chat bubbles."""
+    with _conn() as c:
+        turns = c.execute(
+            "SELECT speaker, text FROM turns WHERE conversation_id = ? ORDER BY seq", (conversation_id,)
+        ).fetchall()
+    return "\n".join(f"{'Caller' if t['speaker'] != 'agent' else 'Agent'}: {t['text']}" for t in turns)
+
+
+def get_visit_codes(conversation_id: str) -> list[dict]:
+    with _conn() as c:
+        rows = c.execute(
+            "SELECT code, description, rationale, is_primary FROM visit_codes "
+            "WHERE conversation_id = ? ORDER BY is_primary DESC, id",
+            (conversation_id,),
+        ).fetchall()
+    return [dict(r) for r in rows]
+
+
+def save_visit_codes(conversation_id: str, codes: list[dict]) -> None:
+    """Records the post-call transcript pass's result (possibly empty) and marks the conversation
+    as processed either way, so the background poller never re-analyzes the same call twice."""
+    now = practice_now().isoformat()
+    with _conn() as c:
+        for item in codes:
+            c.execute(
+                "INSERT INTO visit_codes (conversation_id, code, description, rationale, is_primary, created_at) "
+                "VALUES (?, ?, ?, ?, 0, ?)",
+                (conversation_id, item["code"], item.get("description", ""), item.get("rationale", ""), now),
+            )
+        c.execute("UPDATE conversations SET codes_extracted_at = ? WHERE id = ?", (now, conversation_id))
+
+
+def increment_code_extraction_attempts(conversation_id: str) -> None:
+    with _conn() as c:
+        c.execute(
+            "UPDATE conversations SET codes_extraction_attempts = codes_extraction_attempts + 1 WHERE id = ?",
+            (conversation_id,),
+        )
+
+
+CODE_EXTRACTION_MAX_ATTEMPTS = 3
+
+
+def list_conversations_pending_code_extraction(limit: int = 5) -> list[dict]:
+    """Ended calls the post-call transcript pass hasn't processed yet — capped retry count so one
+    permanently-failing call (a malformed transcript, a persistent API error) can't loop forever."""
+    with _conn() as c:
+        rows = c.execute(
+            "SELECT id FROM conversations WHERE ended_at IS NOT NULL AND codes_extracted_at IS NULL "
+            "AND codes_extraction_attempts < ? ORDER BY ended_at ASC LIMIT ?",
+            (CODE_EXTRACTION_MAX_ATTEMPTS, limit),
+        ).fetchall()
+    return [dict(r) for r in rows]
 
 
 def get_metrics() -> dict:
@@ -1394,10 +1502,23 @@ def get_calendar_day(day: date) -> dict:
                 ).fetchall()
             ]
 
+    conv_ids = [r["conversation_id"] for r in appt_rows if r["conversation_id"]]
+    codes_by_conv: dict[str, list[dict]] = {}
+    if conv_ids:
+        with _conn() as c:
+            placeholders = ",".join("?" * len(conv_ids))
+            for r in c.execute(
+                f"SELECT conversation_id, code, description, rationale, is_primary FROM visit_codes "
+                f"WHERE conversation_id IN ({placeholders}) ORDER BY is_primary DESC, id",
+                conv_ids,
+            ).fetchall():
+                codes_by_conv.setdefault(r["conversation_id"], []).append(dict(r))
+
     appointments = []
     for r in appt_rows:
         d = dict(r)
         d["patient_name"] = f"{d.pop('first_name')} {d.pop('last_name')}"
+        d["codes"] = codes_by_conv.get(d["conversation_id"], [])
         appointments.append(d)
 
     pending = []

@@ -689,7 +689,13 @@ class SchedulerAgent(Agent):
 
         async with context.with_filler("One moment, I'm getting that booked for you.", delay=1.5):
             try:
-                result = store.book_appointment(self.shared.matched_patient_id, slot_id, appointment_type, note)
+                result = store.book_appointment(
+                    self.shared.matched_patient_id,
+                    slot_id,
+                    appointment_type,
+                    note,
+                    conversation_id=self.shared.conversation_id,
+                )
             except store.SlotTaken:
                 _record(self.shared, "book_appointment", {"slot_id": slot_id}, "error", "Slot taken")
                 raise ToolError("That slot was just taken. Apologise and call get_availability again for a new option.")

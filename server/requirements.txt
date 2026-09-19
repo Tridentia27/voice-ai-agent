@@ -2,6 +2,11 @@ fastapi
 uvicorn[standard]
 livekit-api
 python-dotenv
+# code_extraction.py's post-call transcript pass uses the raw SDK directly (not the livekit-agents
+# LLM plugin agent.py uses) — pinned to match agent/requirements.txt's anthropic<1.0 constraint so
+# the two requirements files resolve to one compatible version when installed into the same
+# production environment (see render.yaml's single combined buildCommand).
+anthropic<1.0
 # store.py (imported from agent/) uses zoneinfo — see agent/requirements.txt for why tzdata is
 # pinned here too; this server process needs the same fallback data source.
 tzdata

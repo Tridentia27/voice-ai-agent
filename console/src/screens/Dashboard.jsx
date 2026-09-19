@@ -237,6 +237,30 @@ function CallDetailModal({ conversationId, onClose, onResolve }) {
             </div>
           </div>
         )}
+
+        {detail && detail.visit_codes && detail.visit_codes.length > 0 && (
+          <div className="px-5 py-4" style={{ borderTop: `1px solid ${C.line}` }}>
+            <h3 className="text-xs font-semibold uppercase tracking-wide mb-3" style={{ color: C.muted }}>
+              Coded procedures
+            </h3>
+            <div className="space-y-2">
+              {detail.visit_codes.map((vc, i) => (
+                <div key={i} className="flex items-start gap-2 text-xs">
+                  <Pill tone={vc.is_primary ? "good" : "neutral"}>{vc.code}</Pill>
+                  <div className="min-w-0">
+                    <div style={{ color: C.text }}>{vc.description}</div>
+                    <div style={{ color: C.muted }}>{vc.rationale}</div>
+                  </div>
+                </div>
+              ))}
+            </div>
+            <p className="text-[11px] mt-3" style={{ color: C.muted }}>
+              {detail.visit_codes.some((vc) => !vc.is_primary)
+                ? "Secondary codes are pulled from the transcript automatically — informational only, not a diagnosis."
+                : ""}
+            </p>
+          </div>
+        )}
       </div>
     </div>
   );

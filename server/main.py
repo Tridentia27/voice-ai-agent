@@ -1,4 +1,6 @@
+import asyncio
 import base64
+import logging
 import os
 import re
 import sqlite3
@@ -18,15 +20,20 @@ from pydantic import BaseModel
 
 load_dotenv()
 
+logger = logging.getLogger(__name__)
+
 # store.py, gcal.py and sms.py are pure stdlib (sqlite3/json/dataclasses/urllib) so they import
 # fine across the agent's Python 3.12 venv and this server's Python 3.9 venv — one schema, one set
-# of queries, no duplicated database code between the two processes.
+# of queries, no duplicated database code between the two processes. code_extraction.py isn't pure
+# stdlib (it needs the raw anthropic SDK) but still lives here rather than in agent/ — it only ever
+# runs after a call has ended, so it belongs in the server process, not the live call's.
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "agent"))
 import agent_catalog  # noqa: E402
 import email_notify  # noqa: E402
 import gcal  # noqa: E402
 import sms  # noqa: E402
 import store  # noqa: E402
+import code_extraction  # noqa: E402
 
 store.init_db()
 
@@ -55,6 +62,31 @@ async def _no_cache_html_shell(request: Request, call_next):
         # under /assets/ are unaffected and remain cacheable since their name itself changes.
         response.headers["Cache-Control"] = "no-cache"
     return response
+
+
+CODE_EXTRACTION_POLL_SECONDS = 20
+
+
+async def _code_extraction_loop():
+    """Picks up ended calls and runs the post-call CDT-code extraction pass on them, a few at a
+    time. Lives in the server process (not the agent's) specifically so a slow or failing Anthropic
+    call here can never affect a live conversation — this only ever looks at calls that have
+    already ended."""
+    while True:
+        try:
+            for conv in store.list_conversations_pending_code_extraction(limit=3):
+                try:
+                    await code_extraction.extract_and_save(conv["id"])
+                except Exception:
+                    logger.exception("code extraction loop failed on conversation %s", conv["id"])
+        except Exception:
+            logger.exception("code extraction loop failed to list pending conversations")
+        await asyncio.sleep(CODE_EXTRACTION_POLL_SECONDS)
+
+
+@app.on_event("startup")
+async def _start_code_extraction_loop():
+    asyncio.create_task(_code_extraction_loop())
 
 
 @app.get("/token")
@@ -553,6 +585,7 @@ def _apply_decision(pending: dict, provider: dict, decision: str) -> dict:
             pending["appt_type_code"],
             pending.get("note") or "",
             bypass_agent_gate=True,
+            conversation_id=pending["conversation_id"],
         )
     except store.SlotTaken:
         store.resolve_pending_request(pending["id"], "slot_taken")
