@@ -20,13 +20,15 @@ store.init_db()
 # hitting this is always a bug being caught, never a real conversation being cut short.
 MAX_CALL_DURATION_SECONDS = 20 * 60
 
-# Bounds how long job shutdown waits for an in-flight early-close cleanup task (below) once it's
-# actually scheduled on the event loop. This is not a strict wall-clock ceiling on its own: each
+# Bounds how long job shutdown waits for an in-flight cleanup task (below) once it's actually
+# scheduled on the event loop, before cancelling it and moving on — a genuinely stuck task (e.g.
+# wait_for_idle() never returning) must not hold a room, and its billing, open indefinitely just
+# because shutdown is polite about it. This is not a strict wall-clock ceiling on its own: each
 # such task makes a synchronous, blocking store.* (sqlite3) call, which can itself block the event
 # loop for up to store's own busy_timeout (10s, see store._conn()) before this wait's clock is
 # even able to elapse. Worst case, shutdown can take on the order of busy_timeout plus this value,
 # not just this value.
-SESSION_CLEANUP_SHUTDOWN_TIMEOUT_SECONDS = 10
+SESSION_CLEANUP_SHUTDOWN_TIMEOUT_SECONDS = 3
 
 
 async def entrypoint(ctx: JobContext):
@@ -37,20 +39,62 @@ async def entrypoint(ctx: JobContext):
     store.create_conversation(conversation_id, channel="voice")
     shared = SharedState(conversation_id)
 
+    # Tracks every in-flight cleanup task (early session-close, and the normal end-of-call hangup
+    # below) so job shutdown (below) can wait on them, bounded, and cancel+await whatever's still
+    # pending rather than abandoning it — instead of leaving them fire-and-forget.
+    _cleanup_tasks: set[asyncio.Task] = set()
+
+    def _track_cleanup_task(task: asyncio.Task) -> None:
+        _cleanup_tasks.add(task)
+
+        def _on_done(t: asyncio.Task) -> None:
+            _cleanup_tasks.discard(t)
+            if not t.cancelled() and (exc := t.exception()) is not None:
+                # exc_info expects a live exception context (or an explicit (type, value,
+                # traceback) tuple) — passing the exception object alone here does not reliably
+                # carry its traceback once the task has already finished.
+                logger.error(
+                    "session cleanup task failed: %s", t.get_name(),
+                    exc_info=(type(exc), exc, exc.__traceback__),
+                )
+
+        task.add_done_callback(_on_done)
+
+    def _spawn_cleanup(coro, *, name: str) -> asyncio.Task:
+        # Keeps a strong reference to an otherwise fire-and-forget task so it can't be garbage
+        # collected mid-flight.
+        task = asyncio.create_task(coro, name=name)
+        _track_cleanup_task(task)
+        return task
+
     async def _hangup():
         # Actually end the call once the conversation is done, instead of leaving the room open
         # until the caller manually hangs up — wait for any in-flight speech (the tool result
         # itself, if the model says anything more after "Conversation closed.") to finish first,
         # then delete the room outright so every participant (browser tester or a real phone
         # caller) is disconnected, not just the agent.
+        #
+        # dental_agent._do_end_conversation schedules this via asyncio.create_task(shared.on_ended())
+        # rather than awaiting it directly (and _on_llm_exhausted below awaits it in-line, as part
+        # of its own task) — either way, tracking whichever task ends up running this body (rather
+        # than wrapping it in yet another task) is what lets job shutdown wait for/cancel it below.
+        task = asyncio.current_task()
+        if task is not None:
+            _track_cleanup_task(task)
+        # delete_room() lives in a finally so it still runs even if wait_for_idle() is cancelled
+        # (e.g. job shutdown cancelling a stuck hangup task after its bounded timeout, below) —
+        # a plain except Exception around wait_for_idle() alone wouldn't catch that, since
+        # asyncio.CancelledError is a BaseException, and would leave the room undeleted.
         try:
-            await session.wait_for_idle()
-        except Exception:
-            logger.debug("wait_for_idle failed before hangup; deleting the room anyway", exc_info=True)
-        try:
-            await ctx.delete_room()
-        except Exception:
-            logger.warning("failed to delete room after call ended", exc_info=True)
+            try:
+                await session.wait_for_idle()
+            except Exception:
+                logger.debug("wait_for_idle failed before hangup; deleting the room anyway", exc_info=True)
+        finally:
+            try:
+                await ctx.delete_room()
+            except Exception:
+                logger.warning("failed to delete room after call ended", exc_info=True)
 
     shared.on_ended = _hangup
 
@@ -62,10 +106,19 @@ async def entrypoint(ctx: JobContext):
             "call %s exceeded max duration (%ss) — force-ending as a stuck-session safeguard",
             conversation_id, MAX_CALL_DURATION_SECONDS,
         )
-        store.flag_needs_human(conversation_id)
-        store.end_conversation(
-            conversation_id, "callback", "Call exceeded the maximum allowed duration — force-ended as a safeguard."
-        )
+        # Neither persistence call may block reclaiming the room — this watchdog exists precisely
+        # for the stuck-session case, so it must be the most robust cleanup path, not the most
+        # fragile one.
+        try:
+            store.flag_needs_human(conversation_id)
+        except Exception:
+            logger.warning("watchdog failed to flag_needs_human for %s", conversation_id, exc_info=True)
+        try:
+            store.end_conversation(
+                conversation_id, "callback", "Call exceeded the maximum allowed duration — force-ended as a safeguard."
+            )
+        except Exception:
+            logger.warning("watchdog failed to end_conversation for %s", conversation_id, exc_info=True)
         # Deletes the room directly rather than going through shared.on_ended()/_hangup() — that
         # path waits for the session to go idle first, which is exactly what a genuinely stuck
         # session (the reason this watchdog exists) might never do. This is a force-kill, not a
@@ -181,19 +234,30 @@ async def entrypoint(ctx: JobContext):
         finally:
             session.off("conversation_item_added", _capture_next_user_turn)
 
-        store.flag_needs_human(conversation_id)
+        # None of these persistence calls may block hanging up below — a caller shouldn't stay
+        # connected to a dead-air room forever just because a database write failed.
+        try:
+            store.flag_needs_human(conversation_id)
+        except Exception:
+            logger.warning("failed to flag_needs_human during LLM-exhausted cleanup", exc_info=True)
         number_note = (
             f'Caller said (raw, unverified): "{captured["text"]}"'
             if captured["text"]
             else "Caller didn't provide a callback number before the call ended."
         )
-        store.set_handoff_notes(
-            conversation_id,
-            f"Technical issue reaching the AI service — the model became unreachable mid-call. {number_note}",
-        )
-        store.end_conversation(
-            conversation_id, "callback", "Technical issue reaching the AI service — flagged for a callback."
-        )
+        try:
+            store.set_handoff_notes(
+                conversation_id,
+                f"Technical issue reaching the AI service — the model became unreachable mid-call. {number_note}",
+            )
+        except Exception:
+            logger.warning("failed to set_handoff_notes during LLM-exhausted cleanup", exc_info=True)
+        try:
+            store.end_conversation(
+                conversation_id, "callback", "Technical issue reaching the AI service — flagged for a callback."
+            )
+        except Exception:
+            logger.warning("failed to end_conversation during LLM-exhausted cleanup", exc_info=True)
         await shared.on_ended()
 
     # Closing the AgentSession (e.g. the caller hanging up, or the framework's own retry budget
@@ -205,28 +269,7 @@ async def entrypoint(ctx: JobContext):
     # JOB_SHUTDOWN is deliberately not handled here — that's _on_shutdown's job, below.
     # USER_INITIATED (this app never triggers it directly today) is left alone too: the existing
     # end_conversation-tool -> _hangup() path is the sole authority for a normal, agent-ended call.
-    _cleanup_tasks: set[asyncio.Task] = set()
-
-    def _spawn_cleanup(coro, *, name: str) -> asyncio.Task:
-        # Keeps a strong reference to an otherwise fire-and-forget task so it can't be garbage
-        # collected mid-flight, and so job shutdown (below) can wait for it instead of the job
-        # tearing down with the task silently abandoned.
-        task = asyncio.create_task(coro, name=name)
-        _cleanup_tasks.add(task)
-
-        def _on_done(t: asyncio.Task) -> None:
-            _cleanup_tasks.discard(t)
-            if not t.cancelled() and (exc := t.exception()) is not None:
-                # exc_info expects a live exception context (or an explicit (type, value,
-                # traceback) tuple) — passing the exception object alone here does not reliably
-                # carry its traceback once the task has already finished.
-                logger.error(
-                    "session cleanup task failed: %s", t.get_name(),
-                    exc_info=(type(exc), exc, exc.__traceback__),
-                )
-
-        task.add_done_callback(_on_done)
-        return task
+    # (_cleanup_tasks/_spawn_cleanup are defined earlier, above _hangup, since _hangup needs them too.)
 
     @session.on("close")
     def _on_session_close(event):
