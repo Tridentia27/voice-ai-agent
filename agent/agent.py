@@ -194,7 +194,13 @@ async def entrypoint(ctx: JobContext):
         if not (isinstance(event.error, LLMError) and not event.error.recoverable) or llm_exhausted:
             return
         llm_exhausted = True
-        asyncio.create_task(_on_llm_exhausted())
+        # Tracked via _spawn_cleanup (not a raw create_task) so job shutdown can wait for, or
+        # cancel-and-await, this task — the same as every other cleanup task below. Previously
+        # this only entered _cleanup_tasks once it reached _hangup() at the very end of its own
+        # body, leaving it invisible to shutdown for the ~15s callback-number flow and the
+        # persistence calls that precede that — long enough for shutdown to record "abandoned"
+        # while this task was still about to independently record "callback" for the same call.
+        _spawn_cleanup(_on_llm_exhausted(), name="llm_exhausted_cleanup")
 
     async def _on_llm_exhausted():
         if store.conversation_outcome(conversation_id) is not None:
@@ -214,51 +220,70 @@ async def entrypoint(ctx: JobContext):
                 got_reply.set()
 
         session.on("conversation_item_added", _capture_next_user_turn)
+        # Now that this task is tracked (_spawn_cleanup, in _on_error above), job shutdown may
+        # cancel it if it's still running past the shutdown timeout — which can happen anywhere
+        # below, well before shared.on_ended()/_hangup() at the very end normally deletes the
+        # room. reached_hangup guards the finally below so a cancellation (or any other exit)
+        # before that point still reclaims the room, instead of leaving it open because _hangup()
+        # itself was never reached to do so.
+        reached_hangup = False
         try:
-            await session.say(
-                "I'm sorry, I'm having trouble connecting to our booking system right now. "
-                "Could you say your phone number so someone can call you back?",
-                allow_interruptions=False,
+            try:
+                await session.say(
+                    "I'm sorry, I'm having trouble connecting to our booking system right now. "
+                    "Could you say your phone number so someone can call you back?",
+                    allow_interruptions=False,
+                )
+                try:
+                    await asyncio.wait_for(got_reply.wait(), timeout=15.0)
+                except asyncio.TimeoutError:
+                    pass
+                await session.say(
+                    "Thanks — I've got that noted, and someone from the practice will call you back "
+                    "shortly. Sorry for the trouble, and have a great day.",
+                    allow_interruptions=False,
+                )
+            except Exception:
+                logger.warning("failed during the LLM-exhausted callback-number flow", exc_info=True)
+            finally:
+                session.off("conversation_item_added", _capture_next_user_turn)
+
+            # None of these persistence calls may block hanging up below — a caller shouldn't stay
+            # connected to a dead-air room forever just because a database write failed.
+            try:
+                store.flag_needs_human(conversation_id)
+            except Exception:
+                logger.warning("failed to flag_needs_human during LLM-exhausted cleanup", exc_info=True)
+            number_note = (
+                f'Caller said (raw, unverified): "{captured["text"]}"'
+                if captured["text"]
+                else "Caller didn't provide a callback number before the call ended."
             )
             try:
-                await asyncio.wait_for(got_reply.wait(), timeout=15.0)
-            except asyncio.TimeoutError:
-                pass
-            await session.say(
-                "Thanks — I've got that noted, and someone from the practice will call you back "
-                "shortly. Sorry for the trouble, and have a great day.",
-                allow_interruptions=False,
-            )
-        except Exception:
-            logger.warning("failed during the LLM-exhausted callback-number flow", exc_info=True)
-        finally:
-            session.off("conversation_item_added", _capture_next_user_turn)
+                store.set_handoff_notes(
+                    conversation_id,
+                    f"Technical issue reaching the AI service — the model became unreachable mid-call. {number_note}",
+                )
+            except Exception:
+                logger.warning("failed to set_handoff_notes during LLM-exhausted cleanup", exc_info=True)
+            try:
+                store.end_conversation(
+                    conversation_id, "callback", "Technical issue reaching the AI service — flagged for a callback."
+                )
+            except Exception:
+                logger.warning("failed to end_conversation during LLM-exhausted cleanup", exc_info=True)
 
-        # None of these persistence calls may block hanging up below — a caller shouldn't stay
-        # connected to a dead-air room forever just because a database write failed.
-        try:
-            store.flag_needs_human(conversation_id)
-        except Exception:
-            logger.warning("failed to flag_needs_human during LLM-exhausted cleanup", exc_info=True)
-        number_note = (
-            f'Caller said (raw, unverified): "{captured["text"]}"'
-            if captured["text"]
-            else "Caller didn't provide a callback number before the call ended."
-        )
-        try:
-            store.set_handoff_notes(
-                conversation_id,
-                f"Technical issue reaching the AI service — the model became unreachable mid-call. {number_note}",
-            )
-        except Exception:
-            logger.warning("failed to set_handoff_notes during LLM-exhausted cleanup", exc_info=True)
-        try:
-            store.end_conversation(
-                conversation_id, "callback", "Technical issue reaching the AI service — flagged for a callback."
-            )
-        except Exception:
-            logger.warning("failed to end_conversation during LLM-exhausted cleanup", exc_info=True)
-        await shared.on_ended()
+            reached_hangup = True
+            await shared.on_ended()
+        finally:
+            if not reached_hangup:
+                try:
+                    await ctx.delete_room()
+                except Exception:
+                    logger.warning(
+                        "failed to delete room after LLM-exhausted cleanup was cancelled before hangup",
+                        exc_info=True,
+                    )
 
     # Closing the AgentSession (e.g. the caller hanging up, or the framework's own retry budget
     # for repeated STT/TTS/LLM errors running out) does not by itself end the job or delete the
