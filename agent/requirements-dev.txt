@@ -1,0 +1,6 @@
+# Dev-only: unit tests for agent/agent.py + agent/store.py session-cleanup behavior. Never
+# installed in production (render.yaml only installs requirements.txt) — keep it that way, since
+# pytest itself has no business running inside the deployed agent/server processes.
+-r requirements.txt
+pytest
+pytest-asyncio

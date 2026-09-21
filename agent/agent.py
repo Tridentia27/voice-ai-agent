@@ -3,7 +3,7 @@ import logging
 
 from dotenv import load_dotenv
 from livekit.agents import AgentSession, ChatMessage, JobContext, WorkerOptions, cli, inference
-from livekit.agents.voice.events import LLMError
+from livekit.agents.voice.events import CloseReason, LLMError
 from livekit.plugins import anthropic, silero
 
 import store
@@ -19,6 +19,14 @@ store.init_db()
 # racking up billed room and inference time. No legitimate call should ever run this long, so
 # hitting this is always a bug being caught, never a real conversation being cut short.
 MAX_CALL_DURATION_SECONDS = 20 * 60
+
+# Bounds how long job shutdown waits for an in-flight early-close cleanup task (below) once it's
+# actually scheduled on the event loop. This is not a strict wall-clock ceiling on its own: each
+# such task makes a synchronous, blocking store.* (sqlite3) call, which can itself block the event
+# loop for up to store's own busy_timeout (10s, see store._conn()) before this wait's clock is
+# even able to elapse. Worst case, shutdown can take on the order of busy_timeout plus this value,
+# not just this value.
+SESSION_CLEANUP_SHUTDOWN_TIMEOUT_SECONDS = 10
 
 
 async def entrypoint(ctx: JobContext):
@@ -188,6 +196,78 @@ async def entrypoint(ctx: JobContext):
         )
         await shared.on_ended()
 
+    # Closing the AgentSession (e.g. the caller hanging up, or the framework's own retry budget
+    # for repeated STT/TTS/LLM errors running out) does not by itself end the job or delete the
+    # room — RoomIO's close_on_disconnect only stops the session from interacting; nothing then
+    # reclaims the room, so without this the agent's own participant is left sitting in an
+    # otherwise-empty room until the MAX_CALL_DURATION_SECONDS watchdog eventually catches it.
+    # This reacts to that close promptly instead of relying on the watchdog as the only backstop.
+    # JOB_SHUTDOWN is deliberately not handled here — that's _on_shutdown's job, below.
+    # USER_INITIATED (this app never triggers it directly today) is left alone too: the existing
+    # end_conversation-tool -> _hangup() path is the sole authority for a normal, agent-ended call.
+    _cleanup_tasks: set[asyncio.Task] = set()
+
+    def _spawn_cleanup(coro, *, name: str) -> asyncio.Task:
+        # Keeps a strong reference to an otherwise fire-and-forget task so it can't be garbage
+        # collected mid-flight, and so job shutdown (below) can wait for it instead of the job
+        # tearing down with the task silently abandoned.
+        task = asyncio.create_task(coro, name=name)
+        _cleanup_tasks.add(task)
+
+        def _on_done(t: asyncio.Task) -> None:
+            _cleanup_tasks.discard(t)
+            if not t.cancelled() and (exc := t.exception()) is not None:
+                # exc_info expects a live exception context (or an explicit (type, value,
+                # traceback) tuple) — passing the exception object alone here does not reliably
+                # carry its traceback once the task has already finished.
+                logger.error(
+                    "session cleanup task failed: %s", t.get_name(),
+                    exc_info=(type(exc), exc, exc.__traceback__),
+                )
+
+        task.add_done_callback(_on_done)
+        return task
+
+    @session.on("close")
+    def _on_session_close(event):
+        if event.reason not in (CloseReason.PARTICIPANT_DISCONNECTED, CloseReason.ERROR):
+            return
+        _spawn_cleanup(
+            _on_session_closed_early(event.reason), name=f"session_close_cleanup:{event.reason.value}"
+        )
+
+    async def _on_session_closed_early(reason: CloseReason) -> None:
+        if reason == CloseReason.PARTICIPANT_DISCONNECTED:
+            outcome, summary = "abandoned", "Caller disconnected before the call ended."
+        else:  # CloseReason.ERROR
+            outcome, summary = "callback", "The call ended after a technical error and was not recoverable."
+
+        try:
+            try:
+                closed = store.end_conversation(conversation_id, outcome, summary)
+            except Exception:
+                closed = False
+                logger.warning(
+                    "failed to record end_conversation during early session-close cleanup (%s)",
+                    reason, exc_info=True,
+                )
+
+            if closed and reason == CloseReason.ERROR:
+                try:
+                    store.flag_needs_human(conversation_id)
+                except Exception:
+                    logger.warning("failed to flag_needs_human during early session-close cleanup", exc_info=True)
+        finally:
+            # Room deletion must not depend on either DB call above: another path may already
+            # have closed the conversation record without yet deleting the room, or either call
+            # here may have failed outright — either way the room still needs to be reclaimed.
+            # delete_room() is already idempotent (a second delete is a harmless no-op the SDK
+            # swallows internally), so calling it unconditionally here is always safe.
+            try:
+                await ctx.delete_room()
+            except Exception:
+                logger.warning("failed to delete room during early session-close cleanup", exc_info=True)
+
     await session.start(agent=FrontDeskAgent(shared), room=ctx.room)
     # Fixed, not LLM-generated: this is the very first thing the caller hears, with no prior turn
     # to recover in if it stalls. A generate_reply() here meant that when the Anthropic call for
@@ -207,6 +287,19 @@ async def entrypoint(ctx: JobContext):
 
     async def _on_shutdown():
         watchdog_task.cancel()
+        if _cleanup_tasks:
+            pending = set(_cleanup_tasks)
+            _done, still_pending = await asyncio.wait(pending, timeout=SESSION_CLEANUP_SHUTDOWN_TIMEOUT_SECONDS)
+            if still_pending:
+                for t in still_pending:
+                    logger.warning(
+                        "session cleanup task %s did not finish before shutdown timeout; cancelling", t.get_name()
+                    )
+                    t.cancel()
+                # Wait for the cancellation itself to be observed rather than leaving these
+                # cancelled-but-unawaited — return_exceptions=True so one task's CancelledError
+                # (or anything else) doesn't stop the others from being awaited too.
+                await asyncio.gather(*still_pending, return_exceptions=True)
         if store.conversation_outcome(conversation_id) is None:
             store.end_conversation(conversation_id, "abandoned", "Caller disconnected before the call ended.")
 
