@@ -12,6 +12,7 @@ EmergencyTransferAgent — reached only via a deterministic handoff when triage 
 from __future__ import annotations
 
 import asyncio
+import logging
 import os
 import re
 from datetime import date, datetime
@@ -26,6 +27,8 @@ import gcal
 import sms
 import store
 import triage
+
+logger = logging.getLogger("voice-agent")
 
 # Where the provider-approval SMS points a tap-to-confirm link — separate process from the
 # server, so it doesn't know its own public URL otherwise.
@@ -228,20 +231,26 @@ def _do_transfer_to_human(shared: SharedState, reason: str, target: str) -> str:
 
 
 def _do_end_conversation(shared: SharedState, outcome: str, summary: str, reason_category: str | None = None) -> str:
-    store.end_conversation(shared.conversation_id, outcome, summary, reason_category)
-    if outcome in ("callback", "escalated"):
-        # Covers the case where the model ends the call this way directly, without ever calling
-        # transfer_to_human/request_callback first — still worth a real handoff note, not just
-        # the free-text summary, since a human reading the queue needs the same structured
-        # context (who, what they wanted, what was already discussed) either way.
-        store.set_handoff_notes(shared.conversation_id, _build_handoff_notes(shared, summary))
-    _record(shared, "end_conversation", {"outcome": outcome, "reason_category": reason_category}, "ok", summary)
-    if shared.on_ended:
-        # Scheduled, not awaited: this runs inside a tool call, and the model's goodbye was
-        # already spoken in the turn before this tool was called (per every end_conversation
-        # docstring) — on_ended itself waits for the session to go fully idle before hanging up,
-        # so scheduling it here rather than blocking this call doesn't risk cutting anything off.
-        asyncio.create_task(shared.on_ended())
+    try:
+        store.end_conversation(shared.conversation_id, outcome, summary, reason_category)
+        if outcome in ("callback", "escalated"):
+            # Covers the case where the model ends the call this way directly, without ever calling
+            # transfer_to_human/request_callback first — still worth a real handoff note, not just
+            # the free-text summary, since a human reading the queue needs the same structured
+            # context (who, what they wanted, what was already discussed) either way.
+            store.set_handoff_notes(shared.conversation_id, _build_handoff_notes(shared, summary))
+        _record(shared, "end_conversation", {"outcome": outcome, "reason_category": reason_category}, "ok", summary)
+    except Exception:
+        # A persistence failure here must not leave the caller connected to the room forever —
+        # on_ended() (scheduled in the finally below, regardless) still hangs up either way.
+        logger.warning("failed to persist end_conversation for a completed call", exc_info=True)
+    finally:
+        if shared.on_ended:
+            # Scheduled, not awaited: this runs inside a tool call, and the model's goodbye was
+            # already spoken in the turn before this tool was called (per every end_conversation
+            # docstring) — on_ended itself waits for the session to go fully idle before hanging up,
+            # so scheduling it here rather than blocking this call doesn't risk cutting anything off.
+            asyncio.create_task(shared.on_ended())
     return "Conversation closed."
 
 

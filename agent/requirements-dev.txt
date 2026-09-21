@@ -1,0 +1,15 @@
+# Test-only dependencies for agent/tests/. Deliberately NOT `-r requirements.txt`: that file pins
+# livekit-agents with the [silero,anthropic,turn-detector] extras, which pull in a real VAD model,
+# a live Anthropic client, and a turn-detection model download — none of which any test here should
+# ever load. conftest.py fakes the livekit.plugins.silero/anthropic modules in sys.modules before
+# agent.py is ever imported (and every test additionally monkeypatches the plugin constructors:
+# VAD.load, anthropic.LLM, inference.STT/TTS), so plain livekit-agents (no extras) is enough: it
+# gives tests the SDK's real JobContext/AgentSession/CloseReason/CloseEvent shapes without ever
+# needing the heavy model plugins. Never installed in production either way (render.yaml only
+# installs requirements.txt) — pytest has no business running inside the deployed agent process.
+livekit-agents~=1.0
+anthropic<1.0
+python-dotenv
+tzdata
+pytest
+pytest-asyncio

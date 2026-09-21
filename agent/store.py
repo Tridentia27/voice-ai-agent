@@ -1137,16 +1137,27 @@ def _infer_reason_category(conversation_id: str, c: sqlite3.Connection) -> str:
     return "billing_other"
 
 
-def end_conversation(conversation_id: str, outcome: str, summary: str, reason_category: str | None = None) -> None:
+def end_conversation(conversation_id: str, outcome: str, summary: str, reason_category: str | None = None) -> bool:
+    """Closes a conversation, but only if it isn't already closed. The WHERE clause (not a
+    separate pre-check) is what makes this atomic — several independent call sites (the model's
+    own end_conversation tool, the max-duration watchdog, the LLM-exhaustion fallback, and the
+    early session-close handler) may all race to close the same call, and SQLite fully serializes
+    the UPDATEs, so at most one ever matches and returns True. Callers that need to know whether
+    they were the one that actually closed it (e.g. to decide whether to also flag_needs_human)
+    should use the return value instead of a prior conversation_outcome() check-then-act, which
+    has a race the atomic UPDATE doesn't.
+    """
     if reason_category is not None and reason_category not in REASON_CATEGORIES:
         reason_category = "billing_other"
     with _conn() as c:
         if reason_category is None:
             reason_category = _infer_reason_category(conversation_id, c)
-        c.execute(
-            "UPDATE conversations SET ended_at = ?, outcome = ?, summary = ?, reason_category = ? WHERE id = ?",
+        cursor = c.execute(
+            "UPDATE conversations SET ended_at = ?, outcome = ?, summary = ?, reason_category = ? "
+            "WHERE id = ? AND outcome IS NULL",
             (practice_now().isoformat(), outcome, summary, reason_category, conversation_id),
         )
+        return cursor.rowcount == 1
 
 
 def conversation_outcome(conversation_id: str) -> str | None:
