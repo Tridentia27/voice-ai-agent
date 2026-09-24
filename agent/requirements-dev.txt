@@ -13,3 +13,6 @@ python-dotenv
 tzdata
 pytest
 pytest-asyncio
+# Used only by test_ci_workflow.py to parse .github/workflows/*.yml into real structures
+# (instead of brittle regex/string matching) when validating the CI workflow.
+PyYAML
